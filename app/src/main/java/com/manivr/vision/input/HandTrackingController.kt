@@ -297,11 +297,8 @@ class HandTrackingController(
                 bmp.copyPixelsFromBuffer(buf)
             } else {
                 val needed = rowBytes * h
-                var tight = tightRgbaBuffer
-                if (tight == null || tight.capacity() < needed) {
-                    tight = ByteBuffer.allocateDirect(needed)
-                    tightRgbaBuffer = tight
-                }
+                val tight = tightRgbaBuffer?.takeIf { it.capacity() >= needed }
+                    ?: ByteBuffer.allocateDirect(needed).also { tightRgbaBuffer = it }
                 tight.clear()
                 val rowScratch = ByteArray(rowBytes)
                 for (row in 0 until h) {
