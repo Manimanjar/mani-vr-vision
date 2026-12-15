@@ -1,7 +1,7 @@
 .gradle/
 build/
-app/build/
+*/build/
 local.properties
-*.iml
 .idea/
+*.iml
 app/src/main/assets/hand_landmarker.task

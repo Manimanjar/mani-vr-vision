@@ -21,19 +21,19 @@ import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.LifecycleOwner
 import com.google.mediapipe.framework.image.BitmapImageBuilder
-import com.google.mediapipe.framework.image.MPImage
 import com.google.mediapipe.tasks.core.BaseOptions
 import com.google.mediapipe.tasks.core.Delegate
 import com.google.mediapipe.tasks.vision.core.RunningMode
 import com.google.mediapipe.tasks.vision.handlandmarker.HandLandmarker
-import com.google.mediapipe.tasks.vision.handlandmarker.HandLandmarker.HandLandmarkerOptions
 import com.google.mediapipe.tasks.vision.handlandmarker.HandLandmarkerResult
 import com.manivr.vision.engine.EnvironmentMode
 import com.manivr.vision.engine.PassthroughController
 import com.manivr.vision.engine.SpatialRenderer
+import java.nio.ByteBuffer
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.math.abs
 import kotlin.math.hypot
 
 class HandTrackingController(
@@ -55,7 +55,7 @@ class HandTrackingController(
     private var handLandmarker: HandLandmarker? = null
     private var cameraProvider: ProcessCameraProvider? = null
     private var reusableBitmap: Bitmap? = null
-    private var tightRgbaBuffer: java.nio.ByteBuffer? = null
+    private var tightRgbaBuffer: ByteBuffer? = null
 
     private val filter2D = OneEuroFilter2D(minCutoff = 1.3f, beta = 0.09f)
     private val filteredOut = FloatArray(2)
@@ -127,7 +127,6 @@ class HandTrackingController(
         mainHandler.removeCallbacks(sleepCheckRunnable)
         mainHandler.post {
             cameraProvider?.unbindAll()
-            // Restore standalone Camera2 passthrough if user is in Passthrough mode
             if (renderer.config.environmentMode == EnvironmentMode.PASSTHROUGH) {
                 passthroughController.resume()
             }
@@ -155,18 +154,13 @@ class HandTrackingController(
             handLandmarker = null
             reusableBitmap?.recycle()
             reusableBitmap = null
+            tightRgbaBuffer = null
         }
         mlExecutor.shutdown()
     }
 
     private fun ensureLandmarker(): Boolean {
         if (handLandmarker != null) return true
-        try {
-            context.assets.open(MODEL_FILENAME).close()
-        } catch (_: Exception) {
-            mainHandler.post { onStatusChanged("Hand model asset missing (Gaze/BT active)") }
-            return false
-        }
         return try {
             handLandmarker = buildLandmarker(Delegate.GPU)
             mainHandler.post { onStatusChanged("Hands: GPU Active") }
@@ -177,7 +171,8 @@ class HandTrackingController(
                 mainHandler.post { onStatusChanged("Hands: CPU Active") }
                 true
             } catch (_: Throwable) {
-                mainHandler.post { onStatusChanged("Hands init failed (Gaze/BT active)") }
+                isEnabled = false
+                mainHandler.post { onStatusChanged("Hand model missing (Gaze/BT active)") }
                 false
             }
         }
@@ -185,18 +180,18 @@ class HandTrackingController(
 
     private fun buildLandmarker(delegate: Delegate): HandLandmarker {
         val baseOptions = BaseOptions.builder()
-            .setModelAssetPath(MODEL_FILENAME)
+            .setModelAssetPath(MODEL_ASSET_PATH)
             .setDelegate(delegate)
             .build()
-        val options = HandLandmarkerOptions.builder()
+        val options = HandLandmarker.HandLandmarkerOptions.builder()
             .setBaseOptions(baseOptions)
             .setRunningMode(RunningMode.LIVE_STREAM)
             .setNumHands(2)
             .setMinHandDetectionConfidence(0.55f)
             .setMinHandPresenceConfidence(0.55f)
             .setMinTrackingConfidence(0.55f)
-            .setResultListener { result: HandLandmarkerResult, _: MPImage -> processLandmarks(result) }
-            .setErrorListener { _: RuntimeException -> }
+            .setResultListener { result, _ -> processLandmarks(result) }
+            .setErrorListener { _ -> }
             .build()
         return HandLandmarker.createFromOptions(context, options)
     }
@@ -210,7 +205,6 @@ class HandTrackingController(
             try {
                 val provider = future.get()
                 cameraProvider = provider
-                // Pause standalone Camera2 passthrough so CameraX owns the single physical camera
                 passthroughController.pause()
                 provider.unbindAll()
 
@@ -303,8 +297,11 @@ class HandTrackingController(
                 bmp.copyPixelsFromBuffer(buf)
             } else {
                 val needed = rowBytes * h
-                val tight = tightRgbaBuffer?.takeIf { it.capacity() >= needed }
-                    ?: java.nio.ByteBuffer.allocateDirect(needed).also { tightRgbaBuffer = it }
+                var tight = tightRgbaBuffer
+                if (tight == null || tight.capacity() < needed) {
+                    tight = ByteBuffer.allocateDirect(needed)
+                    tightRgbaBuffer = tight
+                }
                 tight.clear()
                 val rowScratch = ByteArray(rowBytes)
                 for (row in 0 until h) {
@@ -342,7 +339,6 @@ class HandTrackingController(
         lastGestureTimeMs = now
         renderer.showHandRay = true
 
-        // Primary hand pointer (Index tip #8, Thumb tip #4)
         val h0 = hands[0]
         val indexTip = h0[8]
         val thumbTip = h0[4]
@@ -359,7 +355,6 @@ class HandTrackingController(
         val pitchDeg = (0.5f - filteredOut[1]) * 42f
         onPointerUpdate(yawDeg, pitchDeg, isPinching)
 
-        // Two-hand pinch pull/push resize
         if (hands.size >= 2) {
             val h1 = hands[1]
             val d1 = hypot(h1[8].x() - h1[4].x(), h1[8].y() - h1[4].y())
@@ -367,7 +362,7 @@ class HandTrackingController(
                 val span = hypot(h0[8].x() - h1[8].x(), h0[8].y() - h1[8].y())
                 if (prevTwoHandDist > 0f) {
                     val delta = (span - prevTwoHandDist) * 2.2f
-                    if (kotlin.math.abs(delta) > 0.01f) {
+                    if (abs(delta) > 0.01f) {
                         onTwoHandScale(delta)
                     }
                 }
@@ -379,7 +374,6 @@ class HandTrackingController(
             prevTwoHandDist = -1f
         }
 
-        // Open palm held 0.5s -> toggle Spatial Dock
         val isOpenPalm = !isPinching &&
             h0[8].y() < h0[6].y() &&
             h0[12].y() < h0[10].y() &&
@@ -400,7 +394,7 @@ class HandTrackingController(
     }
 
     companion object {
-        private const val MODEL_FILENAME = "hand_landmarker.task"
+        private const val MODEL_ASSET_PATH = "hand_landmarker.task"
         private const val PINCH_ENGAGE_THRESHOLD = 0.055f
         private const val PINCH_RELEASE_THRESHOLD = 0.080f
         private const val OPEN_PALM_HOLD_MS = 500L
