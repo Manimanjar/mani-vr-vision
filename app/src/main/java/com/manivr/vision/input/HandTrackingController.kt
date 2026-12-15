@@ -94,6 +94,10 @@ class HandTrackingController(
     private var fistCooldownUntilMs = 0L
     private var lastGestureTimeMs = System.currentTimeMillis()
     private val palmWorldScratch = FloatArray(3)
+    private val tipWorldScratch = FloatArray(3)
+    @Volatile
+    var lastPalmSizeNorm: Float = 0f
+        private set
     @Volatile
     private var cameraPreviewBound = false
 
@@ -430,6 +434,7 @@ class HandTrackingController(
             if (isPinching) {
                 isPinching = false
             }
+            lastPalmSizeNorm = 0f
             onPointerUpdate(0f, 0f, false, false)
             prevTwoHandDist = -1f
             openPalmStartMs = 0L
@@ -481,7 +486,15 @@ class HandTrackingController(
         val indexTip = h0[8]
         val thumbTip = h0[4]
         val palmSize = hypot(h0[0].x() - h0[9].x(), h0[0].y() - h0[9].y()).coerceAtLeast(0.04f)
+        lastPalmSizeNorm = palmSize
         val pinchRatio = hypot(indexTip.x() - thumbTip.x(), indexTip.y() - thumbTip.y()) / palmSize
+
+        if (renderer.interactionMode == SpatialRenderer.InteractionMode.GAME) {
+            renderer.normalizedHandToWorldPoint(indexTip.x(), indexTip.y(), indexTip.z(), tipWorldScratch)
+            renderer.balloonPopGame?.checkFingertipProximity(
+                tipWorldScratch[0], tipWorldScratch[1], tipWorldScratch[2]
+            )
+        }
 
         if (!isPinching && pinchRatio < PINCH_RATIO_ENGAGE) {
             isPinching = true

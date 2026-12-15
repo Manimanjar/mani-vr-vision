@@ -19,6 +19,9 @@ import kotlin.math.asin
 import kotlin.math.atan2
 import kotlin.math.sqrt
 import kotlin.math.tan
+import com.manivr.vision.sandbox.AirDrawingSystem
+import com.manivr.vision.sandbox.BalloonPopGame
+import com.manivr.vision.sandbox.Interactive3DObjects
 import com.manivr.vision.ui.RadialAppRing
 
 class SpatialRenderer(
@@ -138,8 +141,21 @@ class SpatialRenderer(
     @Volatile
     var grabbedPanel: SpatialPanel? = null
 
+    enum class InteractionMode {
+        UI,
+        DRAW,
+        GAME
+    }
+
+    @Volatile
+    var interactionMode: InteractionMode = InteractionMode.UI
+
     val radialAppRing = RadialAppRing()
-    val sandboxManager = SpatialSandboxManager()
+    val interactive3DObjects = Interactive3DObjects(VrPrefs(context))
+    @Volatile
+    var airDrawingSystem: AirDrawingSystem? = null
+    @Volatile
+    var balloonPopGame: BalloonPopGame? = null
     var snapshotManager: SnapshotManager? = null
     private val pendingSnapshot = AtomicBoolean(false)
 
@@ -199,7 +215,9 @@ class SpatialRenderer(
         handSkeletonShader = GlShaders.HandSkeletonShader()
         initHandSkeletonGlBuffers()
         radialAppRing.initGl()
-        sandboxManager.initGl()
+        interactive3DObjects.initGl()
+        airDrawingSystem?.initGl()
+        balloonPopGame?.initGl()
 
         fullscreenQuad = GlMeshes.createFullscreenQuadMesh()
         passthroughQuad = GlMeshes.createFlatQuadMesh(widthM = 2.0f, heightM = 2.0f)
@@ -364,8 +382,10 @@ class SpatialRenderer(
         // 2. Spatial Panels / VR180 / VR360 Screen
         renderSpatialPanels(eyeIndex, cfg)
 
-        // 2b. 3D Sandbox (Air Draw, 3D Objects, Pop Game) & Palm-Anchored Radial App Ring
-        sandboxManager.render(eyeViewMatrix, projMatrix, elapsedSec)
+        // 2b. Interactive 3D Objects, Air Drawing, Balloon Pop Game & Radial App Ring
+        interactive3DObjects.render(eyeViewMatrix, projMatrix, elapsedSec)
+        airDrawingSystem?.render(eyeViewMatrix, projMatrix)
+        balloonPopGame?.render(eyeViewMatrix, projMatrix, elapsedSec)
         radialAppRing.render(eyeViewMatrix, projMatrix)
 
         // 3. Live Hand Skeletons + Laser + Gaze Reticle
@@ -1133,7 +1153,7 @@ class SpatialRenderer(
             p.yawDeg = headYaw + offset
             p.pitchDeg = headPitch
         }
-        sandboxManager.recenterAllObjects(dir)
+        interactive3DObjects.bringAllHere(dir)
     }
 
     fun resetLayout(vrPrefs: VrPrefs) {
@@ -1152,7 +1172,10 @@ class SpatialRenderer(
         updateConfig(next)
         vrPrefs.clearPanelLayouts()
         vrPrefs.save(next)
-        sandboxManager.resetAll()
+        interactive3DObjects.clearAll()
+        airDrawingSystem?.exitDrawMode()
+        balloonPopGame?.stopGame()
+        interactionMode = InteractionMode.UI
     }
 
     fun addSecondaryPanel(panel: SpatialPanel) {
@@ -1174,7 +1197,11 @@ class SpatialRenderer(
         val tmpUv = FloatArray(2)
         for (panel in panels) {
             if (!panel.visible) continue
-            if (!includePrimary && panel.id == PRIMARY_PANEL_ID) continue
+            when (interactionMode) {
+                InteractionMode.DRAW -> if (panel.id != AirDrawingSystem.TOOLBAR_PANEL_ID) continue
+                InteractionMode.GAME -> if (panel.id != BalloonPopGame.HUD_PANEL_ID) continue
+                InteractionMode.UI -> if (!includePrimary && panel.id == PRIMARY_PANEL_ID) continue
+            }
             if (panel.intersectRay(rayOrigin, rayDir, tmpUv) && panel.distanceM < bestDist) {
                 bestDist = panel.distanceM
                 bestPanel = panel
@@ -1263,7 +1290,9 @@ class SpatialRenderer(
         rayMesh?.release(); rayMesh = null
 
         radialAppRing.releaseGl()
-        sandboxManager.releaseGl()
+        interactive3DObjects.releaseGl()
+        airDrawingSystem?.releaseGl()
+        balloonPopGame?.releaseGl()
 
         videoShader?.release(); videoShader = null
         nebulaShader?.release(); nebulaShader = null

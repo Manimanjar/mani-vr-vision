@@ -46,6 +46,9 @@ class SpatialDockPanel(
     private val onToggleClock: () -> Unit,
     private val onToggleWeather: () -> Unit,
     private val onToggleGuide: () -> Unit,
+    private val onToggleDrawMode: () -> Unit,
+    private val onSpawn3DObject: () -> Unit,
+    private val onTogglePopGame: () -> Unit,
     private val onToggleTheater: (String) -> Unit,
     private val onBringAllHere: () -> Unit,
     private val onResetLayout: () -> Unit,
@@ -419,6 +422,9 @@ class SpatialDockPanel(
 
         row1.addView(dockTileButton(ctx, "Clock") { onToggleClock() })
         row1.addView(dockTileButton(ctx, "Weather") { onToggleWeather() })
+        row1.addView(dockTileButton(ctx, "Draw", fillColor = Color.rgb(42, 92, 138)) { onToggleDrawMode() })
+        row1.addView(dockTileButton(ctx, "3D Obj", fillColor = Color.rgb(92, 54, 148)) { onSpawn3DObject() })
+        row1.addView(dockTileButton(ctx, "Pop Game", fillColor = Color.rgb(154, 48, 108)) { onTogglePopGame() })
         row1.addView(dockTileButton(ctx, "Guide") { onToggleGuide() })
 
         row1.addView(dockTileButton(ctx, "Settings") {

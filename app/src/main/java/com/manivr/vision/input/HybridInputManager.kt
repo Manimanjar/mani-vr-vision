@@ -92,6 +92,11 @@ class HybridInputManager(
     private var volumeDownDownTimeMs: Long = 0L
     private var lastVolDownPressMs: Long = 0L
     private var volumeDownLongHandled: Boolean = false
+    private var prevHandYawDeg: Float = 0f
+    private var prevHandPitchDeg: Float = 0f
+    private var isRotatingObject: Boolean = false
+    private var isHandDrawing: Boolean = false
+    private var isTriggerDrawing: Boolean = false
 
     // Dwell tracking
     private var dwellPanelId: String? = null
@@ -137,17 +142,31 @@ class HybridInputManager(
                     target.intersectRay(rayOrigin, getHandPointerDir3(), handHitUv)
                     dispatchPanelTouch(target, handHitUv[0], handHitUv[1], MotionEvent.ACTION_UP)
                 }
+                if (isHandDrawing) {
+                    renderer.airDrawingSystem?.onStrokeEnd()
+                    isHandDrawing = false
+                }
+                if (isRotatingObject) {
+                    renderer.interactive3DObjects.endManualRotate()
+                    isRotatingObject = false
+                }
                 activePinchPanelId = null
             }
             wasPinching = false
             return
         }
 
+        val deltaYaw = yawOffsetDeg - prevHandYawDeg
+        val deltaPitch = pitchOffsetDeg - prevHandPitchDeg
+        prevHandYawDeg = yawOffsetDeg
+        prevHandPitchDeg = pitchOffsetDeg
+
         renderer.cursorYawOffsetDeg = yawOffsetDeg.coerceIn(-35f, 35f)
         renderer.cursorPitchOffsetDeg = pitchOffsetDeg.coerceIn(-25f, 25f)
 
         val handDir = getHandPointerDir3()
         val now = System.currentTimeMillis()
+        val mode = renderer.interactionMode
 
         // 1. Check Palm-Anchored Radial App Ring first when visible
         if (renderer.radialAppRing.visible) {
@@ -190,13 +209,18 @@ class HybridInputManager(
         val secondaryOrInteractiveHit = renderer.raycastClosestPanel(
             rayOrigin, handDir, handHitUv, includePrimary = isPrimaryInteractive
         )
-        val primaryCinemaHit = if (secondaryOrInteractiveHit == null && !isPrimaryInteractive && cinemaManager.isVideoActive) {
+        val primaryCinemaHit = if (mode == SpatialRenderer.InteractionMode.UI &&
+            secondaryOrInteractiveHit == null &&
+            !isPrimaryInteractive &&
+            cinemaManager.isVideoActive
+        ) {
             val primary = renderer.getPrimaryPanel()
             if (primary != null && primary.visible && primary.intersectRay(rayOrigin, handDir, handHitUv)) primary else null
         } else {
             null
         }
         val panel = secondaryOrInteractiveHit ?: primaryCinemaHit
+        val palmNorm = handTrackingController?.lastPalmSizeNorm ?: 0f
 
         if (pinching && !wasPinching) {
             handDwellPanelId = null
@@ -209,8 +233,18 @@ class HybridInputManager(
             if (panel != null && (panel.id != SpatialRenderer.PRIMARY_PANEL_ID || isPrimaryInteractive)) {
                 dispatchPanelTouch(panel, handHitUv[0], handHitUv[1], MotionEvent.ACTION_DOWN)
             } else if (panel == null) {
-                renderer.sandboxManager.onPointerInteraction(handDir, isDown = true, isPressed = true, isUp = false)
-                    ?.let { mainHandler.post { onShowToast(it) } }
+                when (mode) {
+                    SpatialRenderer.InteractionMode.DRAW -> {
+                        isHandDrawing = true
+                        renderer.airDrawingSystem?.onStrokeStart(handDir, palmNorm)
+                    }
+                    SpatialRenderer.InteractionMode.GAME -> {
+                        renderer.balloonPopGame?.popAtRay(handDir)
+                    }
+                    SpatialRenderer.InteractionMode.UI -> {
+                        isRotatingObject = renderer.interactive3DObjects.startManualRotate(handDir)
+                    }
+                }
             }
         } else if (pinching && wasPinching) {
             val target = activePinchPanelId?.let { renderer.getPanel(it) }
@@ -222,7 +256,11 @@ class HybridInputManager(
                     dispatchPanelTouch(target, handHitUv[0], handHitUv[1], MotionEvent.ACTION_MOVE)
                 }
             } else if (activePinchPanelId == null) {
-                renderer.sandboxManager.onPointerInteraction(handDir, isDown = false, isPressed = true, isUp = false)
+                if (isHandDrawing && mode == SpatialRenderer.InteractionMode.DRAW) {
+                    renderer.airDrawingSystem?.onStrokeMove(handDir, palmNorm)
+                } else if (isRotatingObject && mode == SpatialRenderer.InteractionMode.UI) {
+                    renderer.interactive3DObjects.dragManualRotate(deltaYaw, deltaPitch)
+                }
             }
         } else if (!pinching && wasPinching) {
             val target = activePinchPanelId?.let { renderer.getPanel(it) }
@@ -232,11 +270,18 @@ class HybridInputManager(
                 if (target.id != SpatialRenderer.PRIMARY_PANEL_ID || isPrimaryInteractive) {
                     dispatchPanelTouch(target, handHitUv[0], handHitUv[1], MotionEvent.ACTION_UP)
                 }
-                if (wasQuickTap) {
+                if (wasQuickTap && mode == SpatialRenderer.InteractionMode.UI) {
                     mainHandler.post { handleQuickTapOnPanel(target) }
                 }
             } else {
-                renderer.sandboxManager.onPointerInteraction(handDir, isDown = false, isPressed = false, isUp = true)
+                if (isHandDrawing) {
+                    renderer.airDrawingSystem?.onStrokeEnd()
+                    isHandDrawing = false
+                }
+                if (isRotatingObject) {
+                    renderer.interactive3DObjects.endManualRotate()
+                    isRotatingObject = false
+                }
             }
             activePinchPanelId = null
         } else if (!pinching) {
@@ -345,6 +390,14 @@ class HybridInputManager(
     }
 
     fun onTwoHandScale(scaleDelta: Float) {
+        if (renderer.interactionMode == SpatialRenderer.InteractionMode.UI &&
+            renderer.interactive3DObjects.hasObjects() &&
+            activePinchPanelId == null
+        ) {
+            if (renderer.interactive3DObjects.scaleActiveBy(scaleDelta * 1.6f)) {
+                return
+            }
+        }
         val nextScale = (renderer.config.screenScale + scaleDelta).coerceIn(0.60f, 1.50f)
         val cfg = renderer.config.copy(screenScale = nextScale)
         renderer.updateConfig(cfg)
@@ -539,19 +592,42 @@ class HybridInputManager(
         val panel = raycastActivePointer(hitUv)
         if (panel != null) {
             dispatchPanelTap(panel, hitUv[0], hitUv[1])
-            handleQuickTapOnPanel(panel)
-        } else {
-            val msg = renderer.sandboxManager.onPointerInteraction(dir, isDown = true, isPressed = false, isUp = true)
-            if (msg != null) {
-                onShowToast(msg)
-            } else {
+            if (renderer.interactionMode == SpatialRenderer.InteractionMode.UI) {
+                handleQuickTapOnPanel(panel)
+            }
+            return
+        }
+        when (renderer.interactionMode) {
+            SpatialRenderer.InteractionMode.DRAW -> {
+                if (!isTriggerDrawing) {
+                    isTriggerDrawing = true
+                    renderer.airDrawingSystem?.onStrokeStart(dir, 0f)
+                    onShowToast("Draw: Stroke started (click again to end)")
+                } else {
+                    renderer.airDrawingSystem?.onStrokeMove(dir, 0f)
+                    renderer.airDrawingSystem?.onStrokeEnd()
+                    isTriggerDrawing = false
+                }
+            }
+            SpatialRenderer.InteractionMode.GAME -> {
+                renderer.balloonPopGame?.popAtRay(dir)
+            }
+            SpatialRenderer.InteractionMode.UI -> {
                 cinemaManager.togglePlayPause()
             }
         }
     }
 
     private fun handleBackAction() {
-        if (shizukuAppRunner.appPanel.visible) {
+        if (isTriggerDrawing) {
+            renderer.airDrawingSystem?.onStrokeEnd()
+            isTriggerDrawing = false
+        }
+        if (renderer.interactionMode == SpatialRenderer.InteractionMode.DRAW) {
+            renderer.airDrawingSystem?.exitDrawMode()
+        } else if (renderer.interactionMode == SpatialRenderer.InteractionMode.GAME) {
+            renderer.balloonPopGame?.stopGame()
+        } else if (shizukuAppRunner.appPanel.visible) {
             shizukuAppRunner.sendBackKey()
         } else if (dockPanel.calibrationPanel.visible) {
             dockPanel.calibrationPanel.visible = false
@@ -565,6 +641,9 @@ class HybridInputManager(
     }
 
     private fun updateDwell() {
+        if (isTriggerDrawing && renderer.interactionMode == SpatialRenderer.InteractionMode.DRAW) {
+            renderer.airDrawingSystem?.onStrokeMove(getPointerDir3(), 0f)
+        }
         val mode = renderer.config.inputMode
         val allowDwell = dwellEnabled || mode == InputMode.GAZE_VOLUME
         if (!allowDwell || handActive || renderer.showHandRay) {

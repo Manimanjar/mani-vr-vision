@@ -128,6 +128,44 @@ class VrPrefs(context: Context) {
         prefs.edit().putLong(resumeKey(uriKey), posMs.coerceAtLeast(0L)).apply()
     }
 
+    fun getBalloonBestScore(): Int =
+        prefs.getInt(KEY_BALLOON_BEST_SCORE, 0)
+
+    fun saveBalloonBestScore(score: Int) {
+        if (score > getBalloonBestScore()) {
+            prefs.edit().putInt(KEY_BALLOON_BEST_SCORE, score).apply()
+        }
+    }
+
+    fun isKeepDrawingsEnabled(): Boolean =
+        prefs.getBoolean(KEY_KEEP_DRAWINGS, true)
+
+    fun setKeepDrawingsEnabled(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_KEEP_DRAWINGS, enabled).apply()
+    }
+
+    fun saveAirDrawingsJson(json: String) {
+        prefs.edit().putString(KEY_AIR_DRAWINGS_JSON, json).apply()
+    }
+
+    fun loadAirDrawingsJson(): String? =
+        prefs.getString(KEY_AIR_DRAWINGS_JSON, null)
+
+    fun clearAirDrawingsJson() {
+        prefs.edit().remove(KEY_AIR_DRAWINGS_JSON).apply()
+    }
+
+    fun save3DObjectsJson(json: String) {
+        prefs.edit().putString(KEY_OBJECTS_3D_JSON, json).apply()
+    }
+
+    fun load3DObjectsJson(): String? =
+        prefs.getString(KEY_OBJECTS_3D_JSON, null)
+
+    fun clear3DObjectsJson() {
+        prefs.edit().remove(KEY_OBJECTS_3D_JSON).apply()
+    }
+
     private fun resumeKey(uriKey: String): String =
         "$RESUME_PREFIX${uriKey.hashCode()}_${uriKey.length}"
 
@@ -161,5 +199,9 @@ class VrPrefs(context: Context) {
         private const val KEY_SAVED_PANEL_IDS = "saved_panel_ids"
         private const val PANEL_PREFIX = "panel_layout_"
         private const val RESUME_PREFIX = "video_resume_"
+        private const val KEY_BALLOON_BEST_SCORE = "balloon_pop_best_score"
+        private const val KEY_KEEP_DRAWINGS = "air_draw_keep_drawings"
+        private const val KEY_AIR_DRAWINGS_JSON = "air_draw_strokes_json"
+        private const val KEY_OBJECTS_3D_JSON = "sandbox_3d_objects_json"
     }
 }

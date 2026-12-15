@@ -6,6 +6,7 @@ import java.nio.ByteOrder
 import kotlin.math.PI
 import kotlin.math.cos
 import kotlin.math.sin
+import kotlin.math.sqrt
 
 class GlMesh(
     vertices: FloatArray,
@@ -339,5 +340,418 @@ object GlMeshes {
         )
         val indices = shortArrayOf(0, 1, 2, 0, 2, 3)
         return GlMesh(vertices, indices, intArrayOf(3, 2))
+    }
+
+    // --- Procedural Lit 3D Meshes (pos:3, normal:3, color:4) ---
+
+    private class LitMeshBuilder {
+        val verts = ArrayList<Float>(2048)
+        val inds = ArrayList<Short>(2048)
+
+        fun addVert(x: Float, y: Float, z: Float, nx: Float, ny: Float, nz: Float, r: Float, g: Float, b: Float, a: Float = 1f): Short {
+            val idx = (verts.size / 10).toShort()
+            verts.add(x); verts.add(y); verts.add(z)
+            val len = sqrt(nx * nx + ny * ny + nz * nz).coerceAtLeast(1e-5f)
+            verts.add(nx / len); verts.add(ny / len); verts.add(nz / len)
+            verts.add(r); verts.add(g); verts.add(b); verts.add(a)
+            return idx
+        }
+
+        fun addTri(a: Short, b: Short, c: Short) {
+            inds.add(a); inds.add(b); inds.add(c)
+        }
+
+        fun addSphere(
+            cx: Float, cy: Float, cz: Float,
+            radius: Float,
+            rings: Int, sectors: Int,
+            colorFn: (u: Float, v: Float) -> FloatArray
+        ) {
+            val base = (verts.size / 10)
+            for (r in 0..rings) {
+                val v = r.toFloat() / rings
+                val phi = PI.toFloat() * v
+                val sp = sin(phi)
+                val cp = cos(phi)
+                for (s in 0..sectors) {
+                    val u = s.toFloat() / sectors
+                    val theta = 2f * PI.toFloat() * u
+                    val nx = sp * cos(theta)
+                    val ny = cp
+                    val nz = sp * sin(theta)
+                    val col = colorFn(u, v)
+                    addVert(
+                        cx + radius * nx, cy + radius * ny, cz + radius * nz,
+                        nx, ny, nz,
+                        col[0], col[1], col[2], if (col.size > 3) col[3] else 1f
+                    )
+                }
+            }
+            val stride = sectors + 1
+            for (r in 0 until rings) {
+                for (s in 0 until sectors) {
+                    val i0 = (base + r * stride + s).toShort()
+                    val i1 = (i0 + 1).toShort()
+                    val i2 = (base + (r + 1) * stride + s).toShort()
+                    val i3 = (i2 + 1).toShort()
+                    addTri(i0, i2, i1)
+                    addTri(i1, i2, i3)
+                }
+            }
+        }
+
+        fun addCylinder(
+            yBottom: Float, yTop: Float,
+            rBottom: Float, rTop: Float,
+            sectors: Int,
+            r: Float, g: Float, b: Float,
+            capTop: Boolean = true, capBottom: Boolean = true
+        ) {
+            val base = verts.size / 10
+            val dy = yTop - yBottom
+            val dr = rBottom - rTop
+            val slopeLen = sqrt(dy * dy + dr * dr).coerceAtLeast(1e-5f)
+            val nySlope = dr / slopeLen
+            val nrSlope = dy / slopeLen
+
+            for (i in 0..sectors) {
+                val theta = (2f * PI.toFloat() * i) / sectors
+                val ct = cos(theta)
+                val st = sin(theta)
+                addVert(rBottom * ct, yBottom, rBottom * st, nrSlope * ct, nySlope, nrSlope * st, r, g, b)
+                addVert(rTop * ct, yTop, rTop * st, nrSlope * ct, nySlope, nrSlope * st, r, g, b)
+            }
+            for (i in 0 until sectors) {
+                val i0 = (base + i * 2).toShort()
+                val i1 = (i0 + 1).toShort()
+                val i2 = (i0 + 2).toShort()
+                val i3 = (i0 + 3).toShort()
+                addTri(i0, i1, i2)
+                addTri(i1, i3, i2)
+            }
+            if (capBottom && rBottom > 0.001f) {
+                val c = addVert(0f, yBottom, 0f, 0f, -1f, 0f, r * 0.8f, g * 0.8f, b * 0.8f)
+                for (i in 0 until sectors) {
+                    val t0 = (2f * PI.toFloat() * i) / sectors
+                    val t1 = (2f * PI.toFloat() * (i + 1)) / sectors
+                    val a = addVert(rBottom * cos(t0), yBottom, rBottom * sin(t0), 0f, -1f, 0f, r * 0.8f, g * 0.8f, b * 0.8f)
+                    val bIdx = addVert(rBottom * cos(t1), yBottom, rBottom * sin(t1), 0f, -1f, 0f, r * 0.8f, g * 0.8f, b * 0.8f)
+                    addTri(c, a, bIdx)
+                }
+            }
+            if (capTop && rTop > 0.001f) {
+                val c = addVert(0f, yTop, 0f, 0f, 1f, 0f, r, g, b)
+                for (i in 0 until sectors) {
+                    val t0 = (2f * PI.toFloat() * i) / sectors
+                    val t1 = (2f * PI.toFloat() * (i + 1)) / sectors
+                    val a = addVert(rTop * cos(t0), yTop, rTop * sin(t0), 0f, 1f, 0f, r, g, b)
+                    val bIdx = addVert(rTop * cos(t1), yTop, rTop * sin(t1), 0f, 1f, 0f, r, g, b)
+                    addTri(c, bIdx, a)
+                }
+            }
+        }
+
+        fun build(): GlMesh = GlMesh(verts.toFloatArray(), inds.toShortArray(), intArrayOf(3, 3, 4))
+    }
+
+    fun createPlanetBodyAndRingMesh(): GlMesh {
+        val mb = LitMeshBuilder()
+        mb.addSphere(0f, 0f, 0f, radius = 0.21f, rings = 20, sectors = 28) { _, v ->
+            val band = 0.5f + 0.5f * sin(v * 18f)
+            floatArrayOf(0.18f + 0.14f * band, 0.54f + 0.26f * band, 0.92f)
+        }
+        // Tilted golden ring (annulus with thickness)
+        val tilt = Math.toRadians(24.0).toFloat()
+        val ct = cos(tilt)
+        val st = sin(tilt)
+        val sectors = 44
+        val innerR = 0.28f
+        val outerR = 0.42f
+        val ringHalfH = 0.012f
+        val base = mb.verts.size / 10
+        for (i in 0..sectors) {
+            val a = (2f * PI.toFloat() * i) / sectors
+            val ca = cos(a)
+            val sa = sin(a)
+            val xi = innerR * ca; val zi = innerR * sa
+            val xo = outerR * ca; val zo = outerR * sa
+            fun pushTilted(x: Float, y: Float, z: Float, nx: Float, ny: Float, nz: Float, r: Float, g: Float, b: Float) {
+                val ry = y * ct - z * st
+                val rz = y * st + z * ct
+                val rny = ny * ct - nz * st
+                val rnz = ny * st + nz * ct
+                mb.addVert(x, ry, rz, nx, rny, rnz, r, g, b)
+            }
+            pushTilted(xi, ringHalfH, zi, 0f, 1f, 0f, 0.98f, 0.80f, 0.34f)
+            pushTilted(xo, ringHalfH, zo, 0f, 1f, 0f, 0.92f, 0.66f, 0.22f)
+            pushTilted(xi, -ringHalfH, zi, 0f, -1f, 0f, 0.82f, 0.58f, 0.18f)
+            pushTilted(xo, -ringHalfH, zo, 0f, -1f, 0f, 0.78f, 0.54f, 0.16f)
+        }
+        for (i in 0 until sectors) {
+            val b0 = base + i * 4
+            val b1 = b0 + 4
+            mb.addTri(b0.toShort(), (b0 + 1).toShort(), b1.toShort())
+            mb.addTri((b0 + 1).toShort(), (b1 + 1).toShort(), b1.toShort())
+            mb.addTri((b0 + 2).toShort(), (b1 + 2).toShort(), (b0 + 3).toShort())
+            mb.addTri((b0 + 3).toShort(), (b1 + 2).toShort(), (b1 + 3).toShort())
+        }
+        return mb.build()
+    }
+
+    fun createPlanetMoonMesh(): GlMesh {
+        val mb = LitMeshBuilder()
+        mb.addSphere(0f, 0f, 0f, radius = 0.058f, rings = 12, sectors = 16) { u, v ->
+            val crater = 0.86f + 0.14f * sin(u * 14f) * cos(v * 10f)
+            floatArrayOf(0.84f * crater, 0.86f * crater, 0.92f * crater)
+        }
+        return mb.build()
+    }
+
+    fun createRocketBodyMesh(): GlMesh {
+        val mb = LitMeshBuilder()
+        // Fuselage cylinder
+        mb.addCylinder(yBottom = -0.18f, yTop = 0.14f, rBottom = 0.095f, rTop = 0.095f, sectors = 24, r = 0.92f, g = 0.94f, b = 0.98f)
+        // Red nose cone
+        mb.addCylinder(yBottom = 0.14f, yTop = 0.34f, rBottom = 0.098f, rTop = 0.002f, sectors = 24, r = 0.95f, g = 0.22f, b = 0.25f, capTop = false)
+        // Cyan porthole window on +Z side
+        mb.addSphere(0f, 0.03f, 0.088f, radius = 0.036f, rings = 10, sectors = 14) { _, _ ->
+            floatArrayOf(0.28f, 0.92f, 1.0f)
+        }
+        // 3 radial fins (120 deg apart)
+        for (k in 0 until 3) {
+            val ang = (2f * PI.toFloat() * k) / 3f
+            val ca = cos(ang); val sa = sin(ang)
+            val tx = -sa * 0.01f; val tz = ca * 0.01f
+            fun addFinFace(nx: Float, ny: Float, nz: Float, sign: Float) {
+                val p0 = mb.addVert(0.085f * ca + tx * sign, -0.18f, 0.085f * sa + tz * sign, nx, ny, nz, 0.92f, 0.20f, 0.24f)
+                val p1 = mb.addVert(0.20f * ca + tx * sign, -0.24f, 0.20f * sa + tz * sign, nx, ny, nz, 0.92f, 0.20f, 0.24f)
+                val p2 = mb.addVert(0.085f * ca + tx * sign, -0.02f, 0.085f * sa + tz * sign, nx, ny, nz, 0.92f, 0.20f, 0.24f)
+                if (sign > 0f) mb.addTri(p0, p1, p2) else mb.addTri(p0, p2, p1)
+            }
+            addFinFace(-sa, 0.1f, ca, 1f)
+            addFinFace(sa, 0.1f, -ca, -1f)
+        }
+        return mb.build()
+    }
+
+    fun createRocketFlameMesh(): GlMesh {
+        val mb = LitMeshBuilder()
+        mb.addCylinder(yBottom = -0.14f, yTop = 0.0f, rBottom = 0.002f, rTop = 0.068f, sectors = 16, r = 1.0f, g = 0.62f, b = 0.12f, capBottom = false)
+        return mb.build()
+    }
+
+    fun createTorusKnotMesh(): GlMesh {
+        val mb = LitMeshBuilder()
+        val p = 2
+        val q = 3
+        val steps = 110
+        val tubeSides = 12
+        val tubeR = 0.052f
+        val scale = 0.135f
+
+        fun knotPos(t: Float): FloatArray {
+            val r = 1.15f + 0.48f * cos(q * t)
+            return floatArrayOf(
+                r * cos(p * t) * scale,
+                0.55f * sin(q * t) * scale,
+                r * sin(p * t) * scale
+            )
+        }
+
+        val base = mb.verts.size / 10
+        for (i in 0..steps) {
+            val t = (2f * PI.toFloat() * i) / steps
+            val c = knotPos(t)
+            val nxt = knotPos(t + 0.01f)
+            var tx = nxt[0] - c[0]; var ty = nxt[1] - c[1]; var tz = nxt[2] - c[2]
+            val tLen = sqrt(tx * tx + ty * ty + tz * tz).coerceAtLeast(1e-5f)
+            tx /= tLen; ty /= tLen; tz /= tLen
+
+            // Arbitrary normal perpendicular to tangent
+            var ux = 0f; var uy = 1f; var uz = 0f
+            if (kotlin.math.abs(ty) > 0.9f) { ux = 1f; uy = 0f }
+            var bx = ty * uz - tz * uy
+            var by = tz * ux - tx * uz
+            var bz = tx * uy - ty * ux
+            val bLen = sqrt(bx * bx + by * by + bz * bz).coerceAtLeast(1e-5f)
+            bx /= bLen; by /= bLen; bz /= bLen
+            val nx = by * tz - bz * ty
+            val ny = bz * tx - bx * tz
+            val nz = bx * ty - by * tx
+
+            val colShift = 0.5f + 0.5f * sin(t * 3f)
+            for (s in 0..tubeSides) {
+                val a = (2f * PI.toFloat() * s) / tubeSides
+                val ca = cos(a); val sa = sin(a)
+                val vnx = nx * ca + bx * sa
+                val vny = ny * ca + by * sa
+                val vnz = nz * ca + bz * sa
+                mb.addVert(
+                    c[0] + vnx * tubeR, c[1] + vny * tubeR, c[2] + vnz * tubeR,
+                    vnx, vny, vnz,
+                    0.96f, 0.16f + 0.16f * colShift, 0.68f + 0.25f * (1f - colShift)
+                )
+            }
+        }
+        val stride = tubeSides + 1
+        for (i in 0 until steps) {
+            for (s in 0 until tubeSides) {
+                val i0 = (base + i * stride + s).toShort()
+                val i1 = (i0 + 1).toShort()
+                val i2 = (base + (i + 1) * stride + s).toShort()
+                val i3 = (i2 + 1).toShort()
+                mb.addTri(i0, i2, i1)
+                mb.addTri(i1, i2, i3)
+            }
+        }
+        return mb.build()
+    }
+
+    fun createCrystalMesh(): GlMesh {
+        val mb = LitMeshBuilder()
+        val phi = (1f + sqrt(5f)) * 0.5f
+        val rawVerts = arrayOf(
+            floatArrayOf(-1f, phi, 0f), floatArrayOf(1f, phi, 0f), floatArrayOf(-1f, -phi, 0f), floatArrayOf(1f, -phi, 0f),
+            floatArrayOf(0f, -1f, phi), floatArrayOf(0f, 1f, phi), floatArrayOf(0f, -1f, -phi), floatArrayOf(0f, 1f, -phi),
+            floatArrayOf(phi, 0f, -1f), floatArrayOf(phi, 0f, 1f), floatArrayOf(-phi, 0f, -1f), floatArrayOf(-phi, 0f, 1f)
+        )
+        val scale = 0.16f
+        for (v in rawVerts) {
+            val l = sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2])
+            v[0] = (v[0] / l) * scale
+            v[1] = (v[1] / l) * scale * 1.35f // elongated crystal proportion
+            v[2] = (v[2] / l) * scale
+        }
+        val faces = arrayOf(
+            intArrayOf(0, 11, 5), intArrayOf(0, 5, 1), intArrayOf(0, 1, 7), intArrayOf(0, 7, 10), intArrayOf(0, 10, 11),
+            intArrayOf(1, 5, 9), intArrayOf(5, 11, 4), intArrayOf(11, 10, 2), intArrayOf(10, 7, 6), intArrayOf(7, 1, 8),
+            intArrayOf(3, 9, 4), intArrayOf(3, 4, 2), intArrayOf(3, 2, 6), intArrayOf(3, 6, 8), intArrayOf(3, 8, 9),
+            intArrayOf(4, 9, 5), intArrayOf(2, 4, 11), intArrayOf(6, 2, 10), intArrayOf(8, 6, 7), intArrayOf(9, 8, 1)
+        )
+        for (f in faces) {
+            val p0 = rawVerts[f[0]]
+            val p1 = rawVerts[f[1]]
+            val p2 = rawVerts[f[2]]
+            val ux = p1[0] - p0[0]; val uy = p1[1] - p0[1]; val uz = p1[2] - p0[2]
+            val vx = p2[0] - p0[0]; val vy = p2[1] - p0[1]; val vz = p2[2] - p0[2]
+            val nx = uy * vz - uz * vy
+            val ny = uz * vx - ux * vz
+            val nz = ux * vy - uy * vx
+            val i0 = mb.addVert(p0[0], p0[1], p0[2], nx, ny, nz, 0.25f, 0.92f, 1.0f, 0.72f)
+            val i1 = mb.addVert(p1[0], p1[1], p1[2], nx, ny, nz, 0.35f, 0.96f, 1.0f, 0.72f)
+            val i2 = mb.addVert(p2[0], p2[1], p2[2], nx, ny, nz, 0.18f, 0.84f, 0.98f, 0.72f)
+            mb.addTri(i0, i1, i2)
+        }
+        return mb.build()
+    }
+
+    fun createDonutMesh(): GlMesh {
+        val mb = LitMeshBuilder()
+        val majorR = 0.20f
+        val minorR = 0.088f
+        val uSteps = 34
+        val vSteps = 18
+
+        fun addTorusLayer(rMinor: Float, yOff: Float, topHalfOnly: Boolean, colorFn: (u: Float, v: Float) -> FloatArray) {
+            val base = mb.verts.size / 10
+            for (i in 0..uSteps) {
+                val uFrac = i.toFloat() / uSteps
+                val u = 2f * PI.toFloat() * uFrac
+                val cu = cos(u); val su = sin(u)
+                for (j in 0..vSteps) {
+                    val vFrac = j.toFloat() / vSteps
+                    val v = if (topHalfOnly) (-0.15f + vFrac * 1.3f) * PI.toFloat() else 2f * PI.toFloat() * vFrac
+                    val cv = cos(v); val sv = sin(v)
+                    val ringR = majorR + rMinor * cv
+                    val x = ringR * cu
+                    val y = rMinor * sv + yOff
+                    val z = ringR * su
+                    val nx = cv * cu
+                    val ny = sv
+                    val nz = cv * su
+                    val col = colorFn(uFrac, vFrac)
+                    mb.addVert(x, y, z, nx, ny, nz, col[0], col[1], col[2])
+                }
+            }
+            val stride = vSteps + 1
+            for (i in 0 until uSteps) {
+                for (j in 0 until vSteps) {
+                    val i0 = (base + i * stride + j).toShort()
+                    val i1 = (i0 + 1).toShort()
+                    val i2 = (base + (i + 1) * stride + j).toShort()
+                    val i3 = (i2 + 1).toShort()
+                    mb.addTri(i0, i1, i2)
+                    mb.addTri(i1, i3, i2)
+                }
+            }
+        }
+
+        // Baked dough torus
+        addTorusLayer(minorR, 0f, false) { _, _ -> floatArrayOf(0.84f, 0.58f, 0.30f) }
+        // Pink icing on upper half
+        addTorusLayer(minorR + 0.008f, 0.006f, true) { u, v ->
+            val sprinkle = ((u * 29f).toInt() + (v * 17f).toInt()) % 11 == 0
+            if (sprinkle) floatArrayOf(0.36f, 0.94f, 1.0f) else floatArrayOf(0.98f, 0.38f, 0.72f)
+        }
+        return mb.build()
+    }
+
+    fun createBalloonMesh(): GlMesh {
+        val mb = LitMeshBuilder()
+        // Teardrop ellipsoid body
+        val rings = 18
+        val sectors = 24
+        val base = mb.verts.size / 10
+        for (r in 0..rings) {
+            val v = r.toFloat() / rings
+            val phi = PI.toFloat() * v
+            val sp = sin(phi)
+            val cp = cos(phi)
+            // Taper bottom half slightly for realistic balloon silhouette
+            val taper = if (cp < 0f) 1.0f + 0.22f * cp else 1.0f
+            val rx = 0.145f * taper
+            val ry = 0.185f
+            for (s in 0..sectors) {
+                val u = s.toFloat() / sectors
+                val theta = 2f * PI.toFloat() * u
+                val x = rx * sp * cos(theta)
+                val y = ry * cp
+                val z = rx * sp * sin(theta)
+                mb.addVert(x, y, z, sp * cos(theta), cp, sp * sin(theta), 1f, 1f, 1f)
+            }
+        }
+        val stride = sectors + 1
+        for (r in 0 until rings) {
+            for (s in 0 until sectors) {
+                val i0 = (base + r * stride + s).toShort()
+                val i1 = (i0 + 1).toShort()
+                val i2 = (base + (r + 1) * stride + s).toShort()
+                val i3 = (i2 + 1).toShort()
+                mb.addTri(i0, i2, i1)
+                mb.addTri(i1, i2, i3)
+            }
+        }
+        // Balloon knot at bottom
+        mb.addCylinder(yBottom = -0.215f, yTop = -0.18f, rBottom = 0.022f, rTop = 0.008f, sectors = 10, r = 0.95f, g = 0.95f, b = 0.95f)
+        return mb.build()
+    }
+
+    fun createBalloonStringMesh(): GlMesh {
+        val verts = FloatArray(10 * 7) // 10 points along wavy string: pos(3), color(4)
+        var idx = 0
+        for (i in 0 until 10) {
+            val t = i / 9f
+            val y = -0.215f - t * 0.28f
+            val x = sin(t * 7f) * 0.018f
+            val z = cos(t * 5f) * 0.012f
+            verts[idx++] = x; verts[idx++] = y; verts[idx++] = z
+            verts[idx++] = 0.88f; verts[idx++] = 0.92f; verts[idx++] = 0.98f; verts[idx++] = 0.78f * (1f - t * 0.5f)
+        }
+        val indices = ShortArray(18)
+        for (i in 0 until 9) {
+            indices[i * 2] = i.toShort()
+            indices[i * 2 + 1] = (i + 1).toShort()
+        }
+        return GlMesh(verts, indices, intArrayOf(3, 4), GLES30.GL_LINES)
     }
 }

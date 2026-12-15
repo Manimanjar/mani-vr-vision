@@ -504,33 +504,141 @@ void main() {
         }
     }
 
-    class SpatialToyShader {
+    class BlinnPhong3DShader {
         val program = linkProgram(VERTEX_SRC, FRAGMENT_SRC)
         val uMvpMatrix = GLES30.glGetUniformLocation(program, "uMvpMatrix")
-        val uColor = GLES30.glGetUniformLocation(program, "uColor")
-        val uTime = GLES30.glGetUniformLocation(program, "uTime")
+        val uModelMatrix = GLES30.glGetUniformLocation(program, "uModelMatrix")
+        val uLightDir = GLES30.glGetUniformLocation(program, "uLightDir")
+        val uViewPos = GLES30.glGetUniformLocation(program, "uViewPos")
+        val uShininess = GLES30.glGetUniformLocation(program, "uShininess")
+        val uAlpha = GLES30.glGetUniformLocation(program, "uAlpha")
+        val uTint = GLES30.glGetUniformLocation(program, "uTint")
 
         fun release() = GLES30.glDeleteProgram(program)
 
         companion object {
             private const val VERTEX_SRC = """#version 300 es
 layout(location = 0) in vec3 aPosition;
+layout(location = 1) in vec3 aNormal;
+layout(location = 2) in vec4 aColor;
 uniform mat4 uMvpMatrix;
-out vec3 vLocalPos;
+uniform mat4 uModelMatrix;
+out vec3 vWorldPos;
+out vec3 vWorldNormal;
+out vec4 vColor;
 void main() {
+    vec4 wp = uModelMatrix * vec4(aPosition, 1.0);
+    vWorldPos = wp.xyz;
+    vWorldNormal = normalize(mat3(uModelMatrix) * aNormal);
+    vColor = aColor;
     gl_Position = uMvpMatrix * vec4(aPosition, 1.0);
-    vLocalPos = aPosition;
 }
 """
             private const val FRAGMENT_SRC = """#version 300 es
 precision mediump float;
-in vec3 vLocalPos;
-uniform vec4 uColor;
-uniform float uTime;
+in vec3 vWorldPos;
+in vec3 vWorldNormal;
+in vec4 vColor;
+uniform vec3 uLightDir;
+uniform vec3 uViewPos;
+uniform float uShininess;
+uniform float uAlpha;
+uniform vec4 uTint;
 out vec4 fragColor;
 void main() {
-    float shimmer = 0.82 + 0.18 * sin(uTime * 3.0 + vLocalPos.x * 8.0 + vLocalPos.y * 8.0);
-    fragColor = vec4(uColor.rgb * shimmer, uColor.a);
+    vec3 N = normalize(vWorldNormal);
+    vec3 L = normalize(uLightDir);
+    vec3 V = normalize(uViewPos - vWorldPos);
+    vec3 H = normalize(L + V);
+
+    // Hemisphere ambient (sky blue-white vs warm dark ground)
+    float hemi = 0.5 + 0.5 * N.y;
+    vec3 ambient = mix(vec3(0.14, 0.14, 0.20), vec3(0.42, 0.48, 0.58), hemi);
+
+    // Directional sun diffuse
+    float diff = max(dot(N, L), 0.0);
+    vec3 diffuse = vec3(0.95, 0.94, 0.90) * diff;
+
+    // Blinn-Phong specular highlight
+    float spec = pow(max(dot(N, H), 0.0), max(uShininess, 4.0));
+    vec3 specular = vec3(0.85, 0.90, 1.0) * spec * 0.65;
+
+    vec3 baseRgb = vColor.rgb * uTint.rgb;
+    vec3 lit = baseRgb * (ambient + diffuse * 0.85) + specular;
+    float outAlpha = clamp(vColor.a * uTint.a * uAlpha, 0.0, 1.0);
+    fragColor = vec4(lit, outAlpha);
+}
+"""
+        }
+    }
+
+    class NeonRibbonShader {
+        val program = linkProgram(VERTEX_SRC, FRAGMENT_SRC)
+        val uMvpMatrix = GLES30.glGetUniformLocation(program, "uMvpMatrix")
+        val uGlowBoost = GLES30.glGetUniformLocation(program, "uGlowBoost")
+
+        fun release() = GLES30.glDeleteProgram(program)
+
+        companion object {
+            private const val VERTEX_SRC = """#version 300 es
+layout(location = 0) in vec3 aPosition;
+layout(location = 1) in vec4 aColor;
+uniform mat4 uMvpMatrix;
+out vec4 vColor;
+void main() {
+    gl_Position = uMvpMatrix * vec4(aPosition, 1.0);
+    vColor = aColor;
+}
+"""
+            private const val FRAGMENT_SRC = """#version 300 es
+precision mediump float;
+in vec4 vColor;
+uniform float uGlowBoost;
+out vec4 fragColor;
+void main() {
+    vec3 col = clamp(vColor.rgb * uGlowBoost, 0.0, 1.0);
+    fragColor = vec4(col, vColor.a);
+}
+"""
+        }
+    }
+
+    class ParticleShader {
+        val program = linkProgram(VERTEX_SRC, FRAGMENT_SRC)
+        val uMvpMatrix = GLES30.glGetUniformLocation(program, "uMvpMatrix")
+        val uPointSize = GLES30.glGetUniformLocation(program, "uPointSize")
+        val uIsPoint = GLES30.glGetUniformLocation(program, "uIsPoint")
+
+        fun release() = GLES30.glDeleteProgram(program)
+
+        companion object {
+            private const val VERTEX_SRC = """#version 300 es
+layout(location = 0) in vec3 aPosition;
+layout(location = 1) in vec4 aColor;
+uniform mat4 uMvpMatrix;
+uniform float uPointSize;
+out vec4 vColor;
+void main() {
+    gl_Position = uMvpMatrix * vec4(aPosition, 1.0);
+    gl_PointSize = uPointSize;
+    vColor = aColor;
+}
+"""
+            private const val FRAGMENT_SRC = """#version 300 es
+precision mediump float;
+in vec4 vColor;
+uniform int uIsPoint;
+out vec4 fragColor;
+void main() {
+    if (uIsPoint == 1) {
+        vec2 c = gl_PointCoord * 2.0 - 1.0;
+        float r2 = dot(c, c);
+        if (r2 > 1.0) discard;
+        float falloff = 1.0 - smoothstep(0.2, 1.0, r2);
+        fragColor = vec4(mix(vColor.rgb, vec3(1.0), falloff * 0.35), vColor.a * falloff);
+    } else {
+        fragColor = vColor;
+    }
 }
 """
         }

@@ -48,6 +48,8 @@ import com.manivr.vision.engine.VrPrefs
 import com.manivr.vision.input.HandTrackingController
 import com.manivr.vision.input.HybridInputManager
 import com.manivr.vision.input.VoiceCommandController
+import com.manivr.vision.sandbox.AirDrawingSystem
+import com.manivr.vision.sandbox.BalloonPopGame
 import com.manivr.vision.ui.RadialAppRing
 import com.manivr.vision.ui.SpatialDockPanel
 import com.manivr.vision.ui.VirtualPanelHost
@@ -75,6 +77,8 @@ class MainActivity : AppCompatActivity() {
     private lateinit var clockWidget: ClockWidgetPanel
     private lateinit var weatherWidget: WeatherWidgetPanel
     private lateinit var controlsGuide: ControlsGuidePanel
+    private lateinit var airDrawingSystem: AirDrawingSystem
+    private lateinit var balloonPopGame: BalloonPopGame
     private lateinit var hybridInputManager: HybridInputManager
     private lateinit var handTrackingController: HandTrackingController
     private lateinit var voiceCommandController: VoiceCommandController
@@ -97,8 +101,12 @@ class MainActivity : AppCompatActivity() {
     private var activeTouchPanelId: String? = null
     private var touchDownX: Float = 0f
     private var touchDownY: Float = 0f
+    private var prevTouchX: Float = 0f
+    private var prevTouchY: Float = 0f
     private var touchDownMs: Long = 0L
     private var touchMoved: Boolean = false
+    private var isTouchDrawing: Boolean = false
+    private var isTouchRotatingObj: Boolean = false
 
     private val uiHandler = Handler(Looper.getMainLooper())
     private val hideOverlayRunnable = Runnable { hideOverlayNow() }
@@ -197,6 +205,30 @@ class MainActivity : AppCompatActivity() {
         )
         controlsGuide = ControlsGuidePanel(this, spatialRenderer) { saveAllLayouts() }
 
+        airDrawingSystem = AirDrawingSystem(this, spatialRenderer, vrPrefs) { entering ->
+            if (entering) {
+                if (balloonPopGame.isGameActive) balloonPopGame.stopGame()
+                spatialRenderer.interactionMode = SpatialRenderer.InteractionMode.DRAW
+                dockPanel.showStatusToast("Draw Mode: Pinch/Drag to draw (UI isolated)")
+            } else if (spatialRenderer.interactionMode == SpatialRenderer.InteractionMode.DRAW) {
+                spatialRenderer.interactionMode = SpatialRenderer.InteractionMode.UI
+                dockPanel.showStatusToast("Draw Mode: Exited")
+            }
+        }
+        spatialRenderer.airDrawingSystem = airDrawingSystem
+
+        balloonPopGame = BalloonPopGame(this, spatialRenderer, vrPrefs) { entering ->
+            if (entering) {
+                if (airDrawingSystem.isDrawMode) airDrawingSystem.exitDrawMode()
+                spatialRenderer.interactionMode = SpatialRenderer.InteractionMode.GAME
+                dockPanel.showStatusToast("Pop Game: 60s! Pinch/Tap balloons!")
+            } else if (spatialRenderer.interactionMode == SpatialRenderer.InteractionMode.GAME) {
+                spatialRenderer.interactionMode = SpatialRenderer.InteractionMode.UI
+                dockPanel.showStatusToast("Pop Game: Exited")
+            }
+        }
+        spatialRenderer.balloonPopGame = balloonPopGame
+
         dockPanel = SpatialDockPanel(
             context = this,
             renderer = spatialRenderer,
@@ -222,6 +254,22 @@ class MainActivity : AppCompatActivity() {
             onToggleClock = { clockWidget.toggleVisibility() },
             onToggleWeather = { weatherWidget.toggleVisibility() },
             onToggleGuide = { controlsGuide.toggleVisibility() },
+            onToggleDrawMode = {
+                val fwd = FloatArray(3)
+                orientationTracker.getForwardRay(fwd)
+                airDrawingSystem.toggleDrawMode(fwd)
+            },
+            onSpawn3DObject = {
+                val fwd = FloatArray(3)
+                orientationTracker.getForwardRay(fwd)
+                val spawned = spatialRenderer.interactive3DObjects.spawnNextInFront(fwd)
+                dockPanel.showStatusToast("Spawned 3D ${spawned.displayName} (Drag to spin, 2-hand pinch to scale)")
+            },
+            onTogglePopGame = {
+                val fwd = FloatArray(3)
+                orientationTracker.getForwardRay(fwd)
+                balloonPopGame.toggleGame(fwd)
+            },
             onToggleTheater = { panelId -> toggleTheaterModeForPanel(panelId) },
             onBringAllHere = {
                 spatialRenderer.bringAllHere()
@@ -238,6 +286,8 @@ class MainActivity : AppCompatActivity() {
         dockPanel.registerExtraHost(clockWidget.host)
         dockPanel.registerExtraHost(weatherWidget.host)
         dockPanel.registerExtraHost(controlsGuide.host)
+        dockPanel.registerExtraHost(airDrawingSystem.toolbarHost)
+        dockPanel.registerExtraHost(balloonPopGame.hudHost)
 
         browserPanel.onLayoutChanged = { saveAllLayouts() }
         browserPanel.onToggleTheater = { toggleTheaterModeForPanel(SpatialBrowserPanel.PANEL_ID) }
@@ -324,6 +374,8 @@ class MainActivity : AppCompatActivity() {
                 clockWidget.attachIfReady()
                 weatherWidget.attachIfReady()
                 controlsGuide.attachIfReady()
+                airDrawingSystem.attachIfReady()
+                balloonPopGame.attachIfReady()
                 dockPanel.refreshDockStates(handTrackingController.isEnabled && !handTrackingController.isSleeping)
             }
         }
@@ -423,16 +475,14 @@ class MainActivity : AppCompatActivity() {
             RadialAppRing.RingAction.BROWSER -> browserPanel.toggleVisibility()
             RadialAppRing.RingAction.APPS -> dockPanel.showAppsDrawer()
             RadialAppRing.RingAction.AIR_DRAW -> {
-                val on = spatialRenderer.sandboxManager.toggleAirDraw()
-                dockPanel.showStatusToast("Air Draw: ${if (on) "ON (Pinch to draw)" else "OFF"}")
+                airDrawingSystem.toggleDrawMode(forward)
             }
             RadialAppRing.RingAction.OBJECTS_3D -> {
-                val on = spatialRenderer.sandboxManager.toggle3DObjects(forward)
-                dockPanel.showStatusToast("3D Objects: ${if (on) "ON" else "OFF"}")
+                val spawned = spatialRenderer.interactive3DObjects.spawnNextInFront(forward)
+                dockPanel.showStatusToast("Spawned 3D ${spawned.displayName}")
             }
             RadialAppRing.RingAction.POP_GAME -> {
-                val on = spatialRenderer.sandboxManager.togglePopGame(forward)
-                dockPanel.showStatusToast("Pop Game: ${if (on) "ON (Pinch orbs!)" else "OFF"}")
+                balloonPopGame.toggleGame(forward)
             }
             RadialAppRing.RingAction.SPACE_ROOM -> {
                 val next = spatialRenderer.cycleEnvironment()
@@ -541,6 +591,8 @@ class MainActivity : AppCompatActivity() {
             MotionEvent.ACTION_DOWN -> {
                 touchDownX = event.x
                 touchDownY = event.y
+                prevTouchX = event.x
+                prevTouchY = event.y
                 touchDownMs = System.currentTimeMillis()
                 touchMoved = false
                 computeTouchOrGazeRay(event)
@@ -555,13 +607,15 @@ class MainActivity : AppCompatActivity() {
                     }
                 }
 
+                val mode = spatialRenderer.interactionMode
                 val secondaryOrInteractiveHit = spatialRenderer.raycastClosestPanel(
                     rayOrigin,
                     rayDir,
                     hitUv,
                     includePrimary = hybridInputManager.isPrimaryInteractive
                 )
-                val primaryCinemaHit = if (secondaryOrInteractiveHit == null &&
+                val primaryCinemaHit = if (mode == SpatialRenderer.InteractionMode.UI &&
+                    secondaryOrInteractiveHit == null &&
                     !hybridInputManager.isPrimaryInteractive &&
                     cinemaManager.isVideoActive
                 ) {
@@ -577,11 +631,25 @@ class MainActivity : AppCompatActivity() {
                         dispatchTouchToPanel(hitPanel.id, hitUv[0], hitUv[1], MotionEvent.ACTION_DOWN)
                     }
                 } else {
-                    spatialRenderer.sandboxManager.onPointerInteraction(rayDir, isDown = true, isPressed = true, isUp = false)
-                        ?.let { dockPanel.showStatusToast(it) }
+                    when (mode) {
+                        SpatialRenderer.InteractionMode.DRAW -> {
+                            isTouchDrawing = true
+                            airDrawingSystem.onStrokeStart(rayDir, handTrackingController.lastPalmSizeNorm)
+                        }
+                        SpatialRenderer.InteractionMode.GAME -> {
+                            balloonPopGame.popAtRay(rayDir)
+                        }
+                        SpatialRenderer.InteractionMode.UI -> {
+                            isTouchRotatingObj = spatialRenderer.interactive3DObjects.startManualRotate(rayDir)
+                        }
+                    }
                 }
             }
             MotionEvent.ACTION_MOVE -> {
+                val dxPx = event.x - prevTouchX
+                val dyPx = event.y - prevTouchY
+                prevTouchX = event.x
+                prevTouchY = event.y
                 if (abs(event.x - touchDownX) > dp(10) || abs(event.y - touchDownY) > dp(10)) {
                     touchMoved = true
                 }
@@ -594,8 +662,11 @@ class MainActivity : AppCompatActivity() {
                             dispatchTouchToPanel(targetId, hitUv[0], hitUv[1], MotionEvent.ACTION_MOVE)
                         }
                     }
-                } else {
-                    spatialRenderer.sandboxManager.onPointerInteraction(rayDir, isDown = false, isPressed = true, isUp = false)
+                } else if (isTouchDrawing && spatialRenderer.interactionMode == SpatialRenderer.InteractionMode.DRAW) {
+                    airDrawingSystem.onStrokeMove(rayDir, handTrackingController.lastPalmSizeNorm)
+                } else if (isTouchRotatingObj && spatialRenderer.interactionMode == SpatialRenderer.InteractionMode.UI) {
+                    val scale = 0.08f
+                    spatialRenderer.interactive3DObjects.dragManualRotate(dxPx * scale, -dyPx * scale)
                 }
             }
             MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
@@ -611,12 +682,21 @@ class MainActivity : AppCompatActivity() {
                     if (targetId != SpatialRenderer.PRIMARY_PANEL_ID || hybridInputManager.isPrimaryInteractive) {
                         dispatchTouchToPanel(targetId, hitUv[0], hitUv[1], event.actionMasked)
                     }
-                    if (wasQuickTap && panel != null) {
+                    if (wasQuickTap && panel != null && spatialRenderer.interactionMode == SpatialRenderer.InteractionMode.UI) {
                         hybridInputManager.handleQuickTapOnPanel(panel)
                     }
                 } else {
-                    spatialRenderer.sandboxManager.onPointerInteraction(rayDir, isDown = false, isPressed = false, isUp = true)
-                    if (event.actionMasked == MotionEvent.ACTION_UP && !touchMoved) {
+                    if (isTouchDrawing) {
+                        airDrawingSystem.onStrokeEnd()
+                        isTouchDrawing = false
+                    }
+                    if (isTouchRotatingObj) {
+                        spatialRenderer.interactive3DObjects.endManualRotate()
+                        isTouchRotatingObj = false
+                    }
+                    if (event.actionMasked == MotionEvent.ACTION_UP && !touchMoved &&
+                        spatialRenderer.interactionMode == SpatialRenderer.InteractionMode.UI
+                    ) {
                         if (overlayBar.visibility == View.VISIBLE) {
                             hideOverlayNow()
                         } else {
@@ -834,6 +914,8 @@ class MainActivity : AppCompatActivity() {
         clockWidget.attachIfReady()
         weatherWidget.attachIfReady()
         controlsGuide.attachIfReady()
+        airDrawingSystem.attachIfReady()
+        balloonPopGame.attachIfReady()
     }
 
     override fun onPause() {
@@ -861,6 +943,8 @@ class MainActivity : AppCompatActivity() {
         clockWidget.release()
         weatherWidget.release()
         controlsGuide.release()
+        airDrawingSystem.release()
+        balloonPopGame.release()
         dockPanel.release()
         browserPanel.release()
         cinemaManager.release()

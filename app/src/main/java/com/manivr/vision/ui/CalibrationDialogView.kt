@@ -273,6 +273,10 @@ class CalibrationDialogView(
             onBringAllHere()
             onStatusToast("Brought all panels & objects here")
         })
+        controlsRow.addView(SpatialUiStyle.pillButton(ctx, "Clear 3D Objects") {
+            renderer.interactive3DObjects.clearAll()
+            onStatusToast("Cleared 3D Objects")
+        })
         controlsRow.addView(SpatialUiStyle.pillButton(ctx, "Reset Layout") {
             onResetLayout()
             onStatusToast("Layout reset to defaults")
