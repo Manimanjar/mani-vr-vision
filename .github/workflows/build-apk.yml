@@ -8,6 +8,8 @@ on:
 jobs:
   build:
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
 
     steps:
       - name: Checkout repository
@@ -35,3 +37,16 @@ jobs:
         with:
           name: Mani-VR-Vision-Debug-APK
           path: app/build/outputs/apk/debug/app-debug.apk
+
+      - name: Publish APK to GitHub Releases
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          cp app/build/outputs/apk/debug/app-debug.apk Mani-VR-Vision-debug.apk
+          if gh release view latest-debug >/dev/null 2>&1; then
+            gh release upload latest-debug Mani-VR-Vision-debug.apk --clobber
+          else
+            gh release create latest-debug Mani-VR-Vision-debug.apk \
+              --title "Mani VR Vision (Debug APK)" \
+              --notes "Automated arm64-v8a debug build from main (${{ github.sha }})"
+          fi
