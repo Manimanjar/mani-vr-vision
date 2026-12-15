@@ -485,22 +485,14 @@ class SpatialSandboxManager {
     }
 
     private fun createLineMesh(verts: FloatArray): GlMesh {
-        val stride = 12
         val count = verts.size / 3
-        val vaos = IntArray(1)
-        val vbos = IntArray(1)
-        GLES30.glGenVertexArrays(1, vaos, 0)
-        GLES30.glGenBuffers(1, vbos, 0)
-        val buf = ByteBuffer.allocateDirect(verts.size * 4).order(ByteOrder.nativeOrder()).asFloatBuffer()
-        buf.put(verts).flip()
-
-        GLES30.glBindVertexArray(vaos[0])
-        GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, vbos[0])
-        GLES30.glBufferData(GLES30.GL_ARRAY_BUFFER, verts.size * 4, buf, GLES30.GL_STATIC_DRAW)
-        GLES30.glEnableVertexAttribArray(0)
-        GLES30.glVertexAttribPointer(0, 3, GLES30.GL_FLOAT, false, stride, 0)
-        GLES30.glBindVertexArray(0)
-        return GlMesh(vaos[0], vbos[0], 0, count, GLES30.GL_LINES)
+        val indices = ShortArray(count) { it.toShort() }
+        return GlMesh(
+            vertices = verts,
+            indices = indices,
+            attribStrides = intArrayOf(3),
+            drawMode = GLES30.GL_LINES
+        )
     }
 
     companion object {
