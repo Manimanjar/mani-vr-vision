@@ -20,6 +20,7 @@ import android.view.Choreographer
 import android.view.Gravity
 import android.view.KeyEvent
 import android.view.MotionEvent
+import android.view.ScaleGestureDetector
 import android.view.Surface
 import android.view.View
 import android.view.WindowManager
@@ -37,6 +38,9 @@ import androidx.core.view.WindowInsetsControllerCompat
 import com.manivr.vision.apps.ShizukuAppRunner
 import com.manivr.vision.browser.SpatialBrowserPanel
 import com.manivr.vision.cinema.CinemaPlayerManager
+import com.manivr.vision.cinema.PrivateVaultManager
+import com.manivr.vision.cinema.SpatialPhotoViewer
+import com.manivr.vision.cinema.WifiMediaServer
 import com.manivr.vision.engine.EnvironmentMode
 import com.manivr.vision.engine.InputMode
 import com.manivr.vision.engine.OrientationTracker
@@ -75,6 +79,11 @@ class MainActivity : AppCompatActivity() {
     private lateinit var spatialRenderer: SpatialRenderer
     private lateinit var snapshotManager: SnapshotManager
     private lateinit var cinemaManager: CinemaPlayerManager
+    private lateinit var photoViewer: SpatialPhotoViewer
+    private lateinit var wifiMediaServer: WifiMediaServer
+    private lateinit var privateVaultManager: PrivateVaultManager
+    private lateinit var photoScaleDetector: ScaleGestureDetector
+    private var isPinchZoomingPhoto: Boolean = false
     private lateinit var browserPanel: SpatialBrowserPanel
     private lateinit var shizukuAppRunner: ShizukuAppRunner
     private lateinit var dockPanel: SpatialDockPanel
@@ -251,6 +260,39 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private val safOtgTreePicker = registerForActivityResult(
+        ActivityResultContracts.OpenDocumentTree()
+    ) { uri ->
+        if (uri != null) {
+            runCatching {
+                contentResolver.takePersistableUriPermission(
+                    uri,
+                    Intent.FLAG_GRANT_READ_URI_PERMISSION
+                )
+            }
+            vrPrefs.saveLastSafTreeUri(uri.toString())
+            if (::dockPanel.isInitialized) {
+                dockPanel.onSafOtgFolderPicked(uri)
+            }
+        }
+    }
+
+    private val safVaultImportPicker = registerForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null && ::privateVaultManager.isInitialized) {
+            val imported = privateVaultManager.importVideoFromUri(uri)
+            if (::dockPanel.isInitialized) {
+                if (imported != null) {
+                    dockPanel.showStatusToast("Added to Vault: ${imported.title}")
+                    dockPanel.refreshVaultUi()
+                } else {
+                    dockPanel.showStatusToast("Vault import failed (unlock vault first)")
+                }
+            }
+        }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
@@ -274,6 +316,32 @@ class MainActivity : AppCompatActivity() {
 
         cinemaManager = CinemaPlayerManager(this, spatialRenderer, vrPrefs)
         cinemaManager.setBtAudioSyncMs(vrConfig.defaultBtAvSyncMs)
+        cinemaManager.onSleepWakeLockChanged = { releaseWakeLock ->
+            runOnUiThread {
+                if (releaseWakeLock) {
+                    window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                    dockPanel.showStatusToast("Sleep Timer: Screen off (AMOLED Black)")
+                } else {
+                    window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                }
+            }
+        }
+        photoViewer = SpatialPhotoViewer(this)
+        spatialRenderer.photoViewer = photoViewer
+        wifiMediaServer = WifiMediaServer(this)
+        privateVaultManager = PrivateVaultManager(this, vrPrefs)
+        photoScaleDetector = ScaleGestureDetector(
+            this,
+            object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
+                override fun onScale(detector: ScaleGestureDetector): Boolean {
+                    if (photoViewer.isPhotoActive) {
+                        photoViewer.adjustZoom(detector.scaleFactor)
+                        return true
+                    }
+                    return false
+                }
+            }
+        )
         browserPanel = SpatialBrowserPanel(this, spatialRenderer, vrPrefs)
         shizukuAppRunner = ShizukuAppRunner(this, spatialRenderer)
         sessionRecoveryManager = SessionRecoveryManager(
@@ -328,10 +396,15 @@ class MainActivity : AppCompatActivity() {
             renderer = spatialRenderer,
             vrPrefs = vrPrefs,
             cinemaManager = cinemaManager,
+            photoViewer = photoViewer,
+            wifiMediaServer = wifiMediaServer,
+            privateVaultManager = privateVaultManager,
             browserPanel = browserPanel,
             shizukuAppRunner = shizukuAppRunner,
             onPickSafVideo = { safVideoPicker.launch(arrayOf("video/*", "application/octet-stream")) },
             onPickSafSubtitle = { safSubtitlePicker.launch(arrayOf("*/*")) },
+            onPickSafOtgFolder = { safOtgTreePicker.launch(null) },
+            onPickSafVaultVideo = { safVaultImportPicker.launch(arrayOf("video/*", "application/octet-stream")) },
             onVoiceMicClick = { voiceCommandController.startListening() },
             onToggleHands = { toggleHandTracking() },
             onSyncPrimaryInteractive = { interactive ->
@@ -790,8 +863,20 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun handleSurfaceTouch(event: MotionEvent): Boolean {
+        if (cinemaManager.isSleepingDimmed && event.actionMasked == MotionEvent.ACTION_DOWN) {
+            cinemaManager.wakeFromSleep()
+            return true
+        }
+        if (photoViewer.isPhotoActive) {
+            photoScaleDetector.onTouchEvent(event)
+            if (event.pointerCount > 1) {
+                isPinchZoomingPhoto = true
+                return true
+            }
+        }
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
+                isPinchZoomingPhoto = false
                 touchDownX = event.x
                 touchDownY = event.y
                 prevTouchX = event.x
@@ -870,9 +955,22 @@ class MainActivity : AppCompatActivity() {
                 } else if (isTouchRotatingObj && spatialRenderer.interactionMode == SpatialRenderer.InteractionMode.UI) {
                     val scale = 0.08f
                     spatialRenderer.interactive3DObjects.dragManualRotate(dxPx * scale, -dyPx * scale)
+                } else if (photoViewer.isPhotoActive && !isPinchZoomingPhoto && photoViewer.zoom > 1.05f) {
+                    val w = glSurfaceView.width.coerceAtLeast(1).toFloat()
+                    val h = glSurfaceView.height.coerceAtLeast(1).toFloat()
+                    photoViewer.panBy(-dxPx / w, dyPx / h)
                 }
             }
             MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                if (photoViewer.isPhotoActive && !isPinchZoomingPhoto && activeTouchPanelId == null && event.actionMasked == MotionEvent.ACTION_UP) {
+                    val dx = event.x - touchDownX
+                    val dy = event.y - touchDownY
+                    if (photoViewer.zoom <= 1.05f && abs(dx) > dp(65) && abs(dx) > abs(dy) * 1.4f) {
+                        if (dx < 0f) photoViewer.nextPhoto() else photoViewer.prevPhoto()
+                        return true
+                    }
+                }
+                isPinchZoomingPhoto = false
                 val targetId = activeTouchPanelId
                 activeTouchPanelId = null
                 val wasQuickTap = event.actionMasked == MotionEvent.ACTION_UP &&
@@ -1072,6 +1170,9 @@ class MainActivity : AppCompatActivity() {
         EnvironmentMode.AMOLED_VOID -> "Void"
         EnvironmentMode.CINEMA_HALL -> "Cinema"
         EnvironmentMode.SPACE_NEBULA -> "Nebula"
+        EnvironmentMode.MOON_SURFACE -> "Moon"
+        EnvironmentMode.STARRY_OCEAN -> "Ocean"
+        EnvironmentMode.COZY_RAINY_NIGHT -> "Rain"
         EnvironmentMode.PASSTHROUGH -> "Passthrough"
     }
 
@@ -1165,6 +1266,8 @@ class MainActivity : AppCompatActivity() {
         onboardingTutorial.release()
         dockPanel.release()
         browserPanel.release()
+        wifiMediaServer.stop()
+        photoViewer.release()
         cinemaManager.release()
         snapshotManager.release()
         passthroughController.release()
@@ -1211,6 +1314,7 @@ class MainActivity : AppCompatActivity() {
             add(Manifest.permission.ACCESS_COARSE_LOCATION)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                 add(Manifest.permission.READ_MEDIA_VIDEO)
+                add(Manifest.permission.READ_MEDIA_IMAGES)
             } else {
                 add(Manifest.permission.READ_EXTERNAL_STORAGE)
             }

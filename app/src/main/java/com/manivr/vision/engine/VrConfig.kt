@@ -12,7 +12,18 @@ enum class EnvironmentMode {
     AMOLED_VOID,
     CINEMA_HALL,
     SPACE_NEBULA,
+    MOON_SURFACE,
+    STARRY_OCEAN,
+    COZY_RAINY_NIGHT,
     PASSTHROUGH
+}
+
+enum class AspectRatioMode(val label: String, val ratio: Float) {
+    AUTO("Auto", 0f),
+    RATIO_16_9("16:9", 16f / 9f),
+    CINEMASCOPE_21_9("21:9", 21f / 9f),
+    RATIO_4_3("4:3", 4f / 3f),
+    STRETCH_FILL("Stretch", 16f / 9f)
 }
 
 enum class ProjectionMode {
@@ -69,5 +80,15 @@ data class VrConfig(
     val autoHideHandsInVideo: Boolean = true,
     val restoreSessionOnLaunch: Boolean = true,
     val defaultBtAvSyncMs: Int = 0,
-    val keyboardSoundEnabled: Boolean = true
+    val keyboardSoundEnabled: Boolean = true,
+    val eyeSwap: Boolean = false,
+    val force2D: Boolean = false,
+    val cinemaContrast: Float = 1.0f,
+    val cinemaSaturation: Float = 1.0f,
+    val cinemaGamma: Float = 1.0f,
+    val aspectRatioMode: AspectRatioMode = AspectRatioMode.AUTO,
+    val subtitleFontSizeSp: Float = 24f,
+    val subtitleOffsetPitchDeg: Float = 0f,
+    val subtitleBoxOpacity: Float = 0.45f,
+    val subtitleSyncSec: Float = 0f
 )

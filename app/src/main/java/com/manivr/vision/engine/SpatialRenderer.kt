@@ -44,7 +44,11 @@ class SpatialRenderer(
 
     // Shaders
     private var videoShader: GlShaders.ExternalOESVideoShader? = null
+    private var photoShader: GlShaders.Photo2DShader? = null
     private var nebulaShader: GlShaders.SpaceNebulaShader? = null
+    private var moonShader: GlShaders.MoonSurfaceShader? = null
+    private var oceanShader: GlShaders.StarryOceanShader? = null
+    private var rainShader: GlShaders.CozyRainyNightShader? = null
     private var cinemaShader: GlShaders.CinemaHallShader? = null
     private var barrelShader: GlShaders.BarrelDistortionShader? = null
     private var reticleShader: GlShaders.ReticleAndRayShader? = null
@@ -148,6 +152,15 @@ class SpatialRenderer(
 
     @Volatile
     var primaryCurvatureDeg: Float = 56f
+
+    @Volatile
+    var sleepDimFactor: Float = 1.0f
+
+    @Volatile
+    var videoAspectRatio: Float = 16f / 9f
+
+    @Volatile
+    var photoViewer: com.manivr.vision.cinema.SpatialPhotoViewer? = null
 
     @Volatile
     var onGlSurfaceReady: (() -> Unit)? = null
@@ -259,7 +272,11 @@ class SpatialRenderer(
         GLES30.glDepthFunc(GLES30.GL_LEQUAL)
 
         videoShader = GlShaders.ExternalOESVideoShader()
+        photoShader = GlShaders.Photo2DShader()
         nebulaShader = GlShaders.SpaceNebulaShader()
+        moonShader = GlShaders.MoonSurfaceShader()
+        oceanShader = GlShaders.StarryOceanShader()
+        rainShader = GlShaders.CozyRainyNightShader()
         cinemaShader = GlShaders.CinemaHallShader()
         barrelShader = GlShaders.BarrelDistortionShader()
         reticleShader = GlShaders.ReticleAndRayShader()
@@ -334,10 +351,15 @@ class SpatialRenderer(
             }
             panel.updateTextureOnGlThread()
         }
+        photoViewer?.syncTextureOnGlThread()
 
-        // Periodic Ambilight color update in Cinema Hall mode
+        // Periodic Ambilight color update in Ambilight-reactive worlds
         frameCounter++
-        if (cfg.environmentMode == EnvironmentMode.CINEMA_HALL && frameCounter % 6 == 0) {
+        val needsAmbilight = cfg.environmentMode == EnvironmentMode.CINEMA_HALL ||
+            cfg.environmentMode == EnvironmentMode.MOON_SURFACE ||
+            cfg.environmentMode == EnvironmentMode.STARRY_OCEAN ||
+            cfg.environmentMode == EnvironmentMode.COZY_RAINY_NIGHT
+        if (needsAmbilight && frameCounter % 6 == 0) {
             sampleAmbilightFromPrimary()
         }
 
@@ -455,6 +477,21 @@ class SpatialRenderer(
             EnvironmentMode.CINEMA_HALL -> {
                 renderCinemaHall()
             }
+            EnvironmentMode.MOON_SURFACE -> {
+                moonShader?.let { s ->
+                    renderAmbilightSkybox(s.program, s.uMvpMatrix, s.uTime, s.uAmbilightColor, elapsedSec)
+                }
+            }
+            EnvironmentMode.STARRY_OCEAN -> {
+                oceanShader?.let { s ->
+                    renderAmbilightSkybox(s.program, s.uMvpMatrix, s.uTime, s.uAmbilightColor, elapsedSec)
+                }
+            }
+            EnvironmentMode.COZY_RAINY_NIGHT -> {
+                rainShader?.let { s ->
+                    renderAmbilightSkybox(s.program, s.uMvpMatrix, s.uTime, s.uAmbilightColor, elapsedSec)
+                }
+            }
             EnvironmentMode.PASSTHROUGH -> {
                 // Rendered below via effectivePassthroughOpacity()
             }
@@ -498,6 +535,30 @@ class SpatialRenderer(
         Matrix.multiplyMM(mvpMatrix, 0, projMatrix, 0, modelMatrix, 0)
         GLES30.glUniformMatrix4fv(shader.uMvpMatrix, 1, false, mvpMatrix, 0)
         GLES30.glUniform1f(shader.uTime, elapsedSec)
+        mesh.draw()
+        GLES30.glDepthMask(true)
+    }
+
+    private fun renderAmbilightSkybox(
+        program: Int,
+        uMvpMatrix: Int,
+        uTime: Int,
+        uAmbilightColor: Int,
+        elapsedSec: Float
+    ) {
+        val mesh = skyboxSphere ?: return
+        GLES30.glDepthMask(false)
+        GLES30.glUseProgram(program)
+        System.arraycopy(headViewMatrix, 0, modelMatrix, 0, 16)
+        Matrix.multiplyMM(mvpMatrix, 0, projMatrix, 0, modelMatrix, 0)
+        GLES30.glUniformMatrix4fv(uMvpMatrix, 1, false, mvpMatrix, 0)
+        GLES30.glUniform1f(uTime, elapsedSec)
+        GLES30.glUniform3f(
+            uAmbilightColor,
+            ambilightColor[0] * ambilightIntensity,
+            ambilightColor[1] * ambilightIntensity,
+            ambilightColor[2] * ambilightIntensity
+        )
         mesh.draw()
         GLES30.glDepthMask(true)
     }
@@ -554,6 +615,12 @@ class SpatialRenderer(
         GLES30.glUniformMatrix4fv(shader.uTexMatrix, 1, false, effectivePassthroughMatrix, 0)
         GLES30.glUniform1i(shader.uEyeIndex, 0)
         GLES30.glUniform1i(shader.uStereoMode, GlShaders.ExternalOESVideoShader.STEREO_MONO)
+        GLES30.glUniform1i(shader.uEyeSwap, 0)
+        GLES30.glUniform1i(shader.uForce2D, 0)
+        GLES30.glUniform2f(shader.uUvCropScale, 1f, 1f)
+        GLES30.glUniform1f(shader.uContrast, 1f)
+        GLES30.glUniform1f(shader.uSaturation, 1f)
+        GLES30.glUniform1f(shader.uGamma, 1f)
         GLES30.glUniform1f(shader.uBrightness, if (blendWithEnv) 1.0f else opacity.coerceIn(0f, 1f))
         GLES30.glUniform1f(shader.uBorderHighlight, 0f)
 
@@ -768,7 +835,7 @@ class SpatialRenderer(
         // Pass 1: Opaque panels
         for (panel in panels) {
             if (!panel.visible || panel.oesTextureId == 0 || panel.isTransparent || panel.opacity < 0.99f) continue
-            drawSinglePanel(shader, panel, cfg)
+            drawSinglePanel(shader, panel, cfg, eyeIndex)
         }
 
         // Pass 2: Transparent / semi-transparent panels (subtitles, glass UI, per-panel opacity 40%-99%)
@@ -783,7 +850,7 @@ class SpatialRenderer(
             } else {
                 GLES30.glBlendFunc(GLES30.GL_SRC_ALPHA, GLES30.GL_ONE_MINUS_SRC_ALPHA)
             }
-            drawSinglePanel(shader, panel, cfg)
+            drawSinglePanel(shader, panel, cfg, eyeIndex)
         }
         GLES30.glBlendFunc(GLES30.GL_SRC_ALPHA, GLES30.GL_ONE_MINUS_SRC_ALPHA)
         GLES30.glDepthMask(true)
@@ -793,11 +860,24 @@ class SpatialRenderer(
     private fun drawSinglePanel(
         shader: GlShaders.ExternalOESVideoShader,
         panel: SpatialPanel,
-        cfg: VrConfig
+        cfg: VrConfig,
+        eyeIndex: Int
     ) {
         val isPrimary = panel.id == PRIMARY_PANEL_ID
+        val pv = photoViewer
+        if (isPrimary && pv != null && pv.isPhotoActive && pv.glTextureId != 0) {
+            drawPhotoOnPrimaryPanel(panel, pv, cfg, eyeIndex)
+            GLES30.glUseProgram(shader.program)
+            GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
+            GLES30.glUniform1i(shader.uTexture, 0)
+            GLES30.glUniform1i(shader.uEyeIndex, eyeIndex)
+            return
+        }
+
         val mesh: GlMesh
         val effectiveStereoMode: Int
+        var cropX = 1f
+        var cropY = 1f
 
         if (isPrimary && (cfg.projectionMode == ProjectionMode.VR_180 || cfg.projectionMode == ProjectionMode.VR_360)) {
             Matrix.setIdentityM(modelMatrix, 0)
@@ -809,10 +889,29 @@ class SpatialRenderer(
             }
         } else {
             if (isPrimary) {
+                val baseW = 3.2f * cfg.screenScale
+                val srcAspect = videoAspectRatio.coerceIn(0.5f, 2.8f)
+                val targetAspect = when (cfg.aspectRatioMode) {
+                    AspectRatioMode.AUTO -> srcAspect
+                    AspectRatioMode.STRETCH_FILL -> 16f / 9f
+                    AspectRatioMode.RATIO_16_9,
+                    AspectRatioMode.CINEMASCOPE_21_9,
+                    AspectRatioMode.RATIO_4_3 -> cfg.aspectRatioMode.ratio
+                }
+                if (cfg.aspectRatioMode != AspectRatioMode.AUTO &&
+                    cfg.aspectRatioMode != AspectRatioMode.STRETCH_FILL &&
+                    abs(srcAspect - targetAspect) > 0.02f
+                ) {
+                    if (srcAspect < targetAspect) {
+                        cropY = (srcAspect / targetAspect).coerceIn(0.4f, 1.0f)
+                    } else {
+                        cropX = (targetAspect / srcAspect).coerceIn(0.4f, 1.0f)
+                    }
+                }
                 panel.distanceM = cfg.screenDistanceM
                 panel.pitchDeg = primaryTiltDeg
-                panel.widthM = 3.2f * cfg.screenScale
-                panel.heightM = 1.8f * cfg.screenScale
+                panel.widthM = baseW
+                panel.heightM = (baseW / targetAspect).coerceIn(0.8f, 3.8f)
                 panel.curvatureDeg = if (cfg.projectionMode == ProjectionMode.FLAT_2D) 0f else primaryCurvatureDeg
                 effectiveStereoMode = when (cfg.projectionMode) {
                     ProjectionMode.SBS_3D -> GlShaders.ExternalOESVideoShader.STEREO_SBS
@@ -832,10 +931,73 @@ class SpatialRenderer(
         GLES30.glUniformMatrix4fv(shader.uMvpMatrix, 1, false, mvpMatrix, 0)
         GLES30.glUniformMatrix4fv(shader.uTexMatrix, 1, false, panel.texMatrix, 0)
         GLES30.glUniform1i(shader.uStereoMode, effectiveStereoMode)
+        GLES30.glUniform1i(shader.uEyeSwap, if (isPrimary && cfg.eyeSwap) 1 else 0)
+        GLES30.glUniform1i(shader.uForce2D, if (isPrimary && cfg.force2D) 1 else 0)
+        GLES30.glUniform2f(shader.uUvCropScale, cropX, cropY)
+        GLES30.glUniform1f(shader.uContrast, if (isPrimary) cfg.cinemaContrast else 1f)
+        GLES30.glUniform1f(shader.uSaturation, if (isPrimary) cfg.cinemaSaturation else 1f)
+        GLES30.glUniform1f(shader.uGamma, if (isPrimary) cfg.cinemaGamma else 1f)
         GLES30.glUniform1f(shader.uBrightness, panel.brightness)
         GLES30.glUniform1f(shader.uBorderHighlight, panel.borderHighlight)
 
         GLES30.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, panel.oesTextureId)
+        mesh.draw()
+    }
+
+    private fun drawPhotoOnPrimaryPanel(
+        panel: SpatialPanel,
+        pv: com.manivr.vision.cinema.SpatialPhotoViewer,
+        cfg: VrConfig,
+        eyeIndex: Int
+    ) {
+        val pShader = photoShader ?: return
+        val mode = pv.viewMode
+        val mesh: GlMesh
+        val stereoMode: Int
+
+        if (mode == com.manivr.vision.cinema.SpatialPhotoViewer.PhotoViewMode.VR_180 ||
+            mode == com.manivr.vision.cinema.SpatialPhotoViewer.PhotoViewMode.PANORAMA_360
+        ) {
+            Matrix.setIdentityM(modelMatrix, 0)
+            mesh = if (mode == com.manivr.vision.cinema.SpatialPhotoViewer.PhotoViewMode.VR_180) vr180Dome!! else vr360Sphere!!
+            stereoMode = if (mode == com.manivr.vision.cinema.SpatialPhotoViewer.PhotoViewMode.VR_180) {
+                GlShaders.ExternalOESVideoShader.STEREO_SBS
+            } else {
+                GlShaders.ExternalOESVideoShader.STEREO_MONO
+            }
+        } else {
+            val baseW = 3.2f * cfg.screenScale
+            val pAspect = pv.photoAspectRatio.coerceIn(0.45f, 2.8f)
+            panel.distanceM = cfg.screenDistanceM
+            panel.pitchDeg = primaryTiltDeg
+            panel.widthM = baseW
+            panel.heightM = (baseW / pAspect).coerceIn(0.9f, 3.6f)
+            panel.curvatureDeg = primaryCurvatureDeg.coerceAtLeast(28f)
+            mesh = panel.getOrUpdateMesh()
+            panel.computeRenderMatrix(modelMatrix)
+            stereoMode = if (mode == com.manivr.vision.cinema.SpatialPhotoViewer.PhotoViewMode.SBS_3D) {
+                GlShaders.ExternalOESVideoShader.STEREO_SBS
+            } else {
+                GlShaders.ExternalOESVideoShader.STEREO_MONO
+            }
+        }
+
+        Matrix.multiplyMM(tempMatrix, 0, eyeViewMatrix, 0, modelMatrix, 0)
+        Matrix.multiplyMM(mvpMatrix, 0, projMatrix, 0, tempMatrix, 0)
+
+        GLES30.glUseProgram(pShader.program)
+        GLES30.glUniformMatrix4fv(pShader.uMvpMatrix, 1, false, mvpMatrix, 0)
+        GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, pv.glTextureId)
+        GLES30.glUniform1i(pShader.uTexture, 0)
+        GLES30.glUniform1i(pShader.uEyeIndex, eyeIndex)
+        GLES30.glUniform1i(pShader.uStereoMode, stereoMode)
+        GLES30.glUniform1i(pShader.uEyeSwap, if (cfg.eyeSwap) 1 else 0)
+        GLES30.glUniform1i(pShader.uForce2D, if (cfg.force2D) 1 else 0)
+        GLES30.glUniform1f(pShader.uZoom, pv.zoom)
+        GLES30.glUniform2f(pShader.uPanOffset, pv.panX, pv.panY)
+        GLES30.glUniform1f(pShader.uBrightness, panel.brightness)
+        GLES30.glUniform1f(pShader.uBorderHighlight, panel.borderHighlight)
         mesh.draw()
     }
 
@@ -1365,7 +1527,7 @@ class SpatialRenderer(
         GLES30.glUniform1i(shader.uIsSbs, 1)
         GLES30.glUniform3f(shader.uChromaticAberration, 0.992f, 1.0f, 1.008f)
         GLES30.glUniform1f(shader.uWarmth, cfg.screenWarmth)
-        GLES30.glUniform1f(shader.uBrightness, cfg.screenBrightness)
+        GLES30.glUniform1f(shader.uBrightness, cfg.screenBrightness * sleepDimFactor.coerceIn(0f, 1f))
         GLES30.glUniform1i(shader.uTexture, 0)
         GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
 
@@ -1395,7 +1557,7 @@ class SpatialRenderer(
         GLES30.glUseProgram(shader.program)
         GLES30.glUniform1i(shader.uIsSbs, 0)
         GLES30.glUniform1f(shader.uWarmth, cfg.screenWarmth)
-        GLES30.glUniform1f(shader.uBrightness, cfg.screenBrightness)
+        GLES30.glUniform1f(shader.uBrightness, cfg.screenBrightness * sleepDimFactor.coerceIn(0f, 1f))
         GLES30.glUniform1i(shader.uTexture, 0)
         GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
         GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, leftEyeFbo!!.colorTexId)
@@ -1419,6 +1581,12 @@ class SpatialRenderer(
         GLES30.glUniformMatrix4fv(shader.uTexMatrix, 1, false, primaryPanel.texMatrix, 0)
         GLES30.glUniform1i(shader.uEyeIndex, 0)
         GLES30.glUniform1i(shader.uStereoMode, GlShaders.ExternalOESVideoShader.STEREO_MONO)
+        GLES30.glUniform1i(shader.uEyeSwap, 0)
+        GLES30.glUniform1i(shader.uForce2D, 0)
+        GLES30.glUniform2f(shader.uUvCropScale, 1f, 1f)
+        GLES30.glUniform1f(shader.uContrast, 1f)
+        GLES30.glUniform1f(shader.uSaturation, 1f)
+        GLES30.glUniform1f(shader.uGamma, 1f)
         GLES30.glUniform1f(shader.uBrightness, 1.0f)
         GLES30.glUniform1f(shader.uBorderHighlight, 0.0f)
         GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
@@ -1604,12 +1772,14 @@ class SpatialRenderer(
     }
 
     fun effectivePassthroughOpacity(): Float {
-        if (isQuickPeekActive) return passthroughController.dimmerAlpha
-        return if (config.environmentMode == EnvironmentMode.PASSTHROUGH) {
+        val dim = sleepDimFactor.coerceIn(0f, 1f)
+        if (isQuickPeekActive) return passthroughController.dimmerAlpha * dim
+        val raw = if (config.environmentMode == EnvironmentMode.PASSTHROUGH) {
             config.passthroughDimmer
         } else {
             config.passthroughOverlayOpacity
         }
+        return raw * dim
     }
 
     fun isPassthroughFeedNeeded(): Boolean =
@@ -2124,11 +2294,16 @@ class SpatialRenderer(
         balloonPopGame?.releaseGl()
 
         videoShader?.release(); videoShader = null
+        photoShader?.release(); photoShader = null
         nebulaShader?.release(); nebulaShader = null
+        moonShader?.release(); moonShader = null
+        oceanShader?.release(); oceanShader = null
+        rainShader?.release(); rainShader = null
         cinemaShader?.release(); cinemaShader = null
         barrelShader?.release(); barrelShader = null
         reticleShader?.release(); reticleShader = null
         handSkeletonShader?.release(); handSkeletonShader = null
+        photoViewer?.releaseGl()
         if (handVaoId != 0) GLES30.glDeleteVertexArrays(1, intArrayOf(handVaoId), 0)
         if (handVboId != 0) GLES30.glDeleteBuffers(1, intArrayOf(handVboId), 0)
         if (hudVaoId != 0) GLES30.glDeleteVertexArrays(1, intArrayOf(hudVaoId), 0)

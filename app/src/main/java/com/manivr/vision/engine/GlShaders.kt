@@ -92,6 +92,12 @@ object GlShaders {
         val uTexture = GLES30.glGetUniformLocation(program, "uTexture")
         val uEyeIndex = GLES30.glGetUniformLocation(program, "uEyeIndex")
         val uStereoMode = GLES30.glGetUniformLocation(program, "uStereoMode")
+        val uEyeSwap = GLES30.glGetUniformLocation(program, "uEyeSwap")
+        val uForce2D = GLES30.glGetUniformLocation(program, "uForce2D")
+        val uUvCropScale = GLES30.glGetUniformLocation(program, "uUvCropScale")
+        val uContrast = GLES30.glGetUniformLocation(program, "uContrast")
+        val uSaturation = GLES30.glGetUniformLocation(program, "uSaturation")
+        val uGamma = GLES30.glGetUniformLocation(program, "uGamma")
         val uBrightness = GLES30.glGetUniformLocation(program, "uBrightness")
         val uBorderHighlight = GLES30.glGetUniformLocation(program, "uBorderHighlight")
 
@@ -120,20 +126,109 @@ uniform samplerExternalOES uTexture;
 uniform mat4 uTexMatrix;
 uniform int uEyeIndex;
 uniform int uStereoMode;
+uniform int uEyeSwap;
+uniform int uForce2D;
+uniform vec2 uUvCropScale;
+uniform float uContrast;
+uniform float uSaturation;
+uniform float uGamma;
 uniform float uBrightness;
 uniform float uBorderHighlight;
 out vec4 fragColor;
 void main() {
-    vec2 uv = vRawUv;
+    vec2 uv = (vRawUv - 0.5) * uUvCropScale + 0.5;
+    int effectiveEye = (uForce2D == 1) ? 0 : uEyeIndex;
+    if (uEyeSwap == 1) {
+        effectiveEye = 1 - effectiveEye;
+    }
     if (uStereoMode == 1) {
-        uv.x = uv.x * 0.5 + (uEyeIndex == 1 ? 0.5 : 0.0);
+        uv.x = uv.x * 0.5 + (effectiveEye == 1 ? 0.5 : 0.0);
     } else if (uStereoMode == 2) {
-        uv.y = uv.y * 0.5 + (uEyeIndex == 0 ? 0.5 : 0.0);
+        uv.y = uv.y * 0.5 + (effectiveEye == 0 ? 0.5 : 0.0);
     }
     vec2 transformedUv = (uTexMatrix * vec4(uv, 0.0, 1.0)).xy;
     vec4 tex = texture(uTexture, transformedUv);
     vec3 color = tex.rgb * uBrightness;
+    if (abs(uGamma - 1.0) > 0.005) {
+        color = pow(max(color, vec3(0.00001)), vec3(1.0 / max(uGamma, 0.1)));
+    }
+    if (abs(uContrast - 1.0) > 0.005) {
+        color = (color - 0.5) * uContrast + 0.5;
+    }
+    if (abs(uSaturation - 1.0) > 0.005) {
+        float luma = dot(color, vec3(0.2126, 0.7152, 0.0722));
+        color = mix(vec3(luma), color, uSaturation);
+    }
+    color = clamp(color, 0.0, 1.0);
 
+    if (uBorderHighlight > 0.01) {
+        float edge = min(min(vRawUv.x, 1.0 - vRawUv.x), min(vRawUv.y, 1.0 - vRawUv.y));
+        float border = 1.0 - smoothstep(0.004, 0.014, edge);
+        color = mix(color, vec3(0.35, 0.78, 1.0), border * uBorderHighlight);
+    }
+    fragColor = vec4(color, tex.a);
+}
+"""
+        }
+    }
+
+    class Photo2DShader {
+        val program = linkProgram(VERTEX_SRC, FRAGMENT_SRC)
+        val uMvpMatrix = GLES30.glGetUniformLocation(program, "uMvpMatrix")
+        val uTexture = GLES30.glGetUniformLocation(program, "uTexture")
+        val uEyeIndex = GLES30.glGetUniformLocation(program, "uEyeIndex")
+        val uStereoMode = GLES30.glGetUniformLocation(program, "uStereoMode")
+        val uEyeSwap = GLES30.glGetUniformLocation(program, "uEyeSwap")
+        val uForce2D = GLES30.glGetUniformLocation(program, "uForce2D")
+        val uZoom = GLES30.glGetUniformLocation(program, "uZoom")
+        val uPanOffset = GLES30.glGetUniformLocation(program, "uPanOffset")
+        val uBrightness = GLES30.glGetUniformLocation(program, "uBrightness")
+        val uBorderHighlight = GLES30.glGetUniformLocation(program, "uBorderHighlight")
+
+        fun release() = GLES30.glDeleteProgram(program)
+
+        companion object {
+            private const val VERTEX_SRC = """#version 300 es
+layout(location = 0) in vec3 aPosition;
+layout(location = 1) in vec2 aTexCoord;
+uniform mat4 uMvpMatrix;
+out vec2 vRawUv;
+void main() {
+    gl_Position = uMvpMatrix * vec4(aPosition, 1.0);
+    vRawUv = aTexCoord;
+}
+"""
+            private const val FRAGMENT_SRC = """#version 300 es
+precision mediump float;
+in vec2 vRawUv;
+uniform sampler2D uTexture;
+uniform int uEyeIndex;
+uniform int uStereoMode;
+uniform int uEyeSwap;
+uniform int uForce2D;
+uniform float uZoom;
+uniform vec2 uPanOffset;
+uniform float uBrightness;
+uniform float uBorderHighlight;
+out vec4 fragColor;
+void main() {
+    vec2 zoomedUv = (vRawUv - 0.5) / max(uZoom, 1.0) + 0.5 + uPanOffset;
+    if (zoomedUv.x < 0.0 || zoomedUv.x > 1.0 || zoomedUv.y < 0.0 || zoomedUv.y > 1.0) {
+        fragColor = vec4(0.01, 0.01, 0.015, 1.0);
+        return;
+    }
+    vec2 uv = vec2(zoomedUv.x, 1.0 - zoomedUv.y);
+    int effectiveEye = (uForce2D == 1) ? 0 : uEyeIndex;
+    if (uEyeSwap == 1) {
+        effectiveEye = 1 - effectiveEye;
+    }
+    if (uStereoMode == 1) {
+        uv.x = uv.x * 0.5 + (effectiveEye == 1 ? 0.5 : 0.0);
+    } else if (uStereoMode == 2) {
+        uv.y = uv.y * 0.5 + (effectiveEye == 0 ? 0.5 : 0.0);
+    }
+    vec4 tex = texture(uTexture, uv);
+    vec3 color = clamp(tex.rgb * uBrightness, 0.0, 1.0);
     if (uBorderHighlight > 0.01) {
         float edge = min(min(vRawUv.x, 1.0 - vRawUv.x), min(vRawUv.y, 1.0 - vRawUv.y));
         float border = 1.0 - smoothstep(0.004, 0.014, edge);
@@ -305,7 +400,7 @@ vec2 distortUv(vec2 centered, float r2, float caFactor) {
 
 vec3 applyEyeComfort(vec3 col) {
     vec3 warmTint = mix(vec3(1.0, 1.0, 1.0), vec3(1.0, 0.78, 0.52), clamp(uWarmth, 0.0, 1.0));
-    return clamp(col * warmTint * clamp(uBrightness, 0.3, 1.2), 0.0, 1.0);
+    return clamp(col * warmTint * clamp(uBrightness, 0.0, 1.2), 0.0, 1.0);
 }
 
 void main() {
@@ -598,6 +693,311 @@ out vec4 fragColor;
 void main() {
     vec3 col = clamp(vColor.rgb * uGlowBoost, 0.0, 1.0);
     fragColor = vec4(col, vColor.a);
+}
+"""
+        }
+    }
+
+    class MoonSurfaceShader {
+        val program = linkProgram(VERTEX_SRC, FRAGMENT_SRC)
+        val uMvpMatrix = GLES30.glGetUniformLocation(program, "uMvpMatrix")
+        val uTime = GLES30.glGetUniformLocation(program, "uTime")
+        val uAmbilightColor = GLES30.glGetUniformLocation(program, "uAmbilightColor")
+
+        fun release() = GLES30.glDeleteProgram(program)
+
+        companion object {
+            private const val VERTEX_SRC = """#version 300 es
+layout(location = 0) in vec3 aPosition;
+uniform mat4 uMvpMatrix;
+out vec3 vDir;
+void main() {
+    gl_Position = uMvpMatrix * vec4(aPosition, 1.0);
+    vDir = normalize(aPosition);
+}
+"""
+            private const val FRAGMENT_SRC = """#version 300 es
+precision mediump float;
+in vec3 vDir;
+uniform float uTime;
+uniform vec3 uAmbilightColor;
+out vec4 fragColor;
+
+float hash21(vec2 p) {
+    p = fract(p * vec2(234.34, 435.345));
+    p += dot(p, p + 34.23);
+    return fract(p.x * p.y);
+}
+
+float hash31(vec3 p) {
+    p = fract(p * vec3(443.897, 441.423, 437.195));
+    p += dot(p, p.yzx + 19.19);
+    return fract((p.x + p.y) * p.z);
+}
+
+float starLayer(vec3 dir, float scale, float threshold) {
+    vec3 p = dir * scale;
+    vec3 id = floor(p);
+    vec3 f = fract(p) - 0.5;
+    float h = hash31(id);
+    if (h < threshold) return 0.0;
+    vec3 off = (vec3(hash31(id + 1.3), hash31(id + 2.7), hash31(id + 4.1)) - 0.5) * 0.55;
+    float d = length(f - off);
+    return smoothstep(0.13, 0.0, d);
+}
+
+float craterField(vec2 p, float scale) {
+    vec2 gv = fract(p * scale) - 0.5;
+    vec2 id = floor(p * scale);
+    float h = hash21(id);
+    if (h < 0.35) return 0.0;
+    vec2 center = (vec2(hash21(id + 3.1), hash21(id + 7.9)) - 0.5) * 0.42;
+    float r = 0.16 + 0.22 * fract(h * 13.7);
+    float d = length(gv - center) / r;
+    float bowl = smoothstep(1.0, 0.2, d) * -0.45;
+    float rim = exp(-pow((d - 0.92) * 5.5, 2.0)) * 0.38;
+    float lit = dot(normalize(gv - center + 0.0001), normalize(vec2(0.6, 0.7)));
+    return bowl + rim * (0.65 + 0.35 * lit);
+}
+
+void main() {
+    vec3 dir = normalize(vDir);
+    float ridge = -0.04 + 0.028 * sin(dir.x * 5.2 + dir.z * 3.1) + 0.012 * cos(dir.x * 13.0 - dir.z * 9.0);
+
+    if (dir.y > ridge) {
+        vec3 sky = vec3(0.002, 0.003, 0.006);
+        float s1 = starLayer(dir, 62.0, 0.968);
+        float s2 = starLayer(dir + vec3(0.21, -0.37, 0.43), 115.0, 0.978) * 0.65;
+        sky += vec3(0.86, 0.91, 1.0) * (s1 + s2);
+
+        // Earth hanging in starry sky (upper-right of forward theater view)
+        vec3 earthDir = normalize(vec3(0.42, 0.38, -0.82));
+        float earthCos = dot(dir, earthDir);
+        float earthRadiusCos = 0.992; // ~7.2 deg apparent radius
+        if (earthCos > earthRadiusCos) {
+            float rimT = clamp((earthCos - earthRadiusCos) / (1.0 - earthRadiusCos), 0.0, 1.0);
+            vec3 rightAx = normalize(cross(vec3(0.0, 1.0, 0.0), earthDir));
+            vec3 upAx = cross(earthDir, rightAx);
+            vec2 eUv = vec2(dot(dir, rightAx), dot(dir, upAx)) / 0.126;
+            float z = sqrt(max(0.0, 1.0 - dot(eUv, eUv)));
+            vec3 n = normalize(vec3(eUv, z));
+            float phase = smoothstep(-0.15, 0.55, dot(n, normalize(vec3(0.75, 0.35, 0.55))));
+            float land = sin(eUv.x * 5.2 + uTime * 0.01) * cos(eUv.y * 4.7 - 0.5) + 0.5 * sin(eUv.x * 11.0 - eUv.y * 8.0);
+            vec3 oceanCol = vec3(0.05, 0.24, 0.58);
+            vec3 landCol = vec3(0.16, 0.38, 0.24);
+            vec3 cloudCol = vec3(0.85, 0.92, 0.98);
+            vec3 earthBase = mix(oceanCol, landCol, smoothstep(0.15, 0.55, land));
+            float clouds = smoothstep(0.35, 0.85, sin(eUv.x * 8.0 - uTime * 0.025 + eUv.y * 4.0) * 0.5 + 0.5);
+            earthBase = mix(earthBase, cloudCol, clouds * 0.45);
+            float fresnel = pow(1.0 - z, 2.4);
+            vec3 earthCol = earthBase * (0.04 + 0.96 * phase) + vec3(0.22, 0.55, 0.95) * fresnel * 0.55 * phase;
+            sky = mix(sky, earthCol, smoothstep(0.0, 0.06, rimT));
+        } else {
+            float halo = smoothstep(0.986, earthRadiusCos, earthCos);
+            sky += vec3(0.04, 0.11, 0.22) * halo * 0.45;
+        }
+        fragColor = vec4(sky, 1.0);
+        return;
+    }
+
+    float t = -1.65 / min(dir.y - ridge - 0.015, -0.015);
+    vec2 groundUv = dir.xz * min(t, 45.0);
+    float c1 = craterField(groundUv, 0.28);
+    float c2 = craterField(groundUv + vec2(4.2, -1.9), 0.72) * 0.6;
+    float grain = (hash21(floor(groundUv * 4.0)) - 0.5) * 0.04;
+    float shade = clamp(0.11 + (c1 + c2) * 0.14 + grain, 0.02, 0.26);
+    float distFade = exp(-length(groundUv) * 0.032);
+    vec3 regolith = vec3(0.76, 0.78, 0.84) * shade * (0.35 + 0.65 * distFade);
+    // Subtle screen ambilight reflection near forward lunar plain
+    float forwardFocus = pow(max(-dir.z, 0.0), 3.0) * distFade;
+    regolith += uAmbilightColor * forwardFocus * 0.14;
+    fragColor = vec4(regolith, 1.0);
+}
+"""
+        }
+    }
+
+    class StarryOceanShader {
+        val program = linkProgram(VERTEX_SRC, FRAGMENT_SRC)
+        val uMvpMatrix = GLES30.glGetUniformLocation(program, "uMvpMatrix")
+        val uTime = GLES30.glGetUniformLocation(program, "uTime")
+        val uAmbilightColor = GLES30.glGetUniformLocation(program, "uAmbilightColor")
+
+        fun release() = GLES30.glDeleteProgram(program)
+
+        companion object {
+            private const val VERTEX_SRC = """#version 300 es
+layout(location = 0) in vec3 aPosition;
+uniform mat4 uMvpMatrix;
+out vec3 vDir;
+void main() {
+    gl_Position = uMvpMatrix * vec4(aPosition, 1.0);
+    vDir = normalize(aPosition);
+}
+"""
+            private const val FRAGMENT_SRC = """#version 300 es
+precision mediump float;
+in vec3 vDir;
+uniform float uTime;
+uniform vec3 uAmbilightColor;
+out vec4 fragColor;
+
+float hash31(vec3 p) {
+    p = fract(p * vec3(443.897, 441.423, 437.195));
+    p += dot(p, p.yzx + 19.19);
+    return fract((p.x + p.y) * p.z);
+}
+
+float starLayer(vec3 dir, float scale, float threshold) {
+    vec3 p = dir * scale;
+    vec3 id = floor(p);
+    vec3 f = fract(p) - 0.5;
+    float h = hash31(id);
+    if (h < threshold) return 0.0;
+    vec3 off = (vec3(hash31(id + 1.1), hash31(id + 2.3), hash31(id + 3.7)) - 0.5) * 0.55;
+    float d = length(f - off);
+    float twinkle = 0.72 + 0.28 * sin(uTime * (1.4 + h * 2.5) + h * 35.0);
+    return smoothstep(0.14, 0.0, d) * twinkle;
+}
+
+vec3 sampleNightSky(vec3 dir) {
+    float hGlow = exp(-abs(dir.y) * 9.0);
+    vec3 base = mix(vec3(0.004, 0.008, 0.020), vec3(0.020, 0.042, 0.085), hGlow * 0.65);
+    float milky = pow(max(0.0, 1.0 - abs(dir.x * 0.65 + dir.y * 0.55 - 0.1)), 4.0);
+    base += vec3(0.015, 0.028, 0.055) * milky;
+    float s1 = starLayer(dir, 58.0, 0.966);
+    float s2 = starLayer(dir + vec3(0.31, -0.17, 0.52), 108.0, 0.976) * 0.65;
+    return base + vec3(0.88, 0.94, 1.0) * (s1 + s2);
+}
+
+void main() {
+    vec3 dir = normalize(vDir);
+    if (dir.y > 0.0) {
+        vec3 sky = sampleNightSky(dir);
+        // Subtle ambient horizon tint from screen
+        float fwd = pow(max(-dir.z, 0.0), 4.0) * exp(-dir.y * 12.0);
+        sky += uAmbilightColor * fwd * 0.16;
+        fragColor = vec4(sky, 1.0);
+        return;
+    }
+
+    float t = -1.8 / min(dir.y, -0.005);
+    float dist = min(t, 65.0);
+    vec2 p = dir.xz * dist;
+    float waveAtten = exp(-dist * 0.035);
+
+    // 3 fast directional waves for shimmering night ocean
+    float w1 = sin(p.x * 1.9 + p.y * 0.7 + uTime * 1.15);
+    float w2 = cos(p.x * 1.1 - p.y * 2.3 + uTime * 0.92);
+    float w3 = sin(p.x * 3.7 + p.y * 3.1 - uTime * 1.65);
+    vec2 slope = vec2(w1 * 0.045 + w3 * 0.025, w2 * 0.045 + w3 * 0.022) * waveAtten;
+
+    vec3 n = normalize(vec3(slope.x, 1.0, slope.y));
+    vec3 reflDir = reflect(dir, n);
+    reflDir.y = abs(reflDir.y);
+
+    float fresnel = pow(1.0 - max(dot(-dir, n), 0.0), 3.0);
+    vec3 reflSky = sampleNightSky(reflDir);
+    vec3 deepWater = vec3(0.004, 0.012, 0.026);
+    vec3 waterCol = mix(deepWater, reflSky * 0.85, clamp(0.18 + fresnel * 0.75, 0.0, 0.95));
+
+    // Shimmering screen Ambilight reflection path across the water toward -Z
+    vec3 screenDir = normalize(vec3(0.0, 0.12, -1.0));
+    float specAlign = pow(max(dot(reflDir, screenDir), 0.0), 18.0);
+    float shimmer = 0.55 + 0.45 * sin(w1 * 3.0 + w2 * 3.0);
+    waterCol += uAmbilightColor * specAlign * shimmer * 0.72;
+
+    fragColor = vec4(waterCol, 1.0);
+}
+"""
+        }
+    }
+
+    class CozyRainyNightShader {
+        val program = linkProgram(VERTEX_SRC, FRAGMENT_SRC)
+        val uMvpMatrix = GLES30.glGetUniformLocation(program, "uMvpMatrix")
+        val uTime = GLES30.glGetUniformLocation(program, "uTime")
+        val uAmbilightColor = GLES30.glGetUniformLocation(program, "uAmbilightColor")
+
+        fun release() = GLES30.glDeleteProgram(program)
+
+        companion object {
+            private const val VERTEX_SRC = """#version 300 es
+layout(location = 0) in vec3 aPosition;
+uniform mat4 uMvpMatrix;
+out vec3 vDir;
+void main() {
+    gl_Position = uMvpMatrix * vec4(aPosition, 1.0);
+    vDir = normalize(aPosition);
+}
+"""
+            private const val FRAGMENT_SRC = """#version 300 es
+precision mediump float;
+in vec3 vDir;
+uniform float uTime;
+uniform vec3 uAmbilightColor;
+out vec4 fragColor;
+
+float hash21(vec2 p) {
+    p = fract(p * vec2(127.1, 311.7));
+    p += dot(p, p + 41.3);
+    return fract(p.x * p.y);
+}
+
+float rainLayer(vec2 uv, float cols, float speed) {
+    vec2 st = vec2(uv.x * cols, uv.y * cols * 0.25 + uTime * speed);
+    vec2 id = floor(st);
+    vec2 f = fract(st);
+    float h = hash21(id);
+    if (h < 0.62) return 0.0;
+    float xOff = (h - 0.81) * 1.4;
+    float dx = abs(f.x - 0.5 - xOff);
+    float streak = smoothstep(0.055, 0.0, dx) * smoothstep(0.05, 0.35, f.y) * smoothstep(0.98, 0.45, f.y);
+    return streak * (0.4 + 0.6 * fract(h * 17.3));
+}
+
+void main() {
+    vec3 dir = normalize(vDir);
+
+    // Minimalist dark penthouse interior silhouette: ceiling/floor & slim panoramic window mullions
+    float az = atan(dir.x, -dir.z);
+    float elev = dir.y;
+    float ceilingMask = smoothstep(0.46, 0.52, elev);
+    float sillMask = smoothstep(-0.24, -0.30, elev);
+    float mullion = smoothstep(0.018, 0.008, abs(fract((az + 0.52) / 1.04) - 0.5));
+    float frameMask = clamp(max(max(ceilingMask, sillMask), mullion), 0.0, 1.0);
+
+    // Outside rainy night sky & distant city bokeh
+    vec3 skyCol = mix(vec3(0.018, 0.022, 0.038), vec3(0.005, 0.007, 0.015), smoothstep(-0.1, 0.5, elev));
+    float skylineH = -0.09 + 0.07 * floor(fract(sin(floor(az * 14.0)) * 43.2) * 3.0) * 0.33;
+    if (elev < skylineH) {
+        skyCol *= 0.45;
+    }
+
+    // Distant warm amber & cool cyan city bokeh lights near horizon
+    vec2 cityUv = vec2(az * 18.0, elev * 32.0);
+    vec2 cId = floor(cityUv);
+    vec2 cF = fract(cityUv) - 0.5;
+    float ch = hash21(cId);
+    if (elev < 0.04 && elev > -0.26 && ch > 0.72) {
+        vec2 cOff = (vec2(hash21(cId + 2.1), hash21(cId + 5.3)) - 0.5) * 0.45;
+        float d = length(cF - cOff);
+        float bokeh = smoothstep(0.32, 0.08, d) * 0.28;
+        vec3 bCol = (fract(ch * 9.1) > 0.38) ? vec3(1.0, 0.66, 0.28) : vec3(0.32, 0.76, 1.0);
+        skyCol += bCol * bokeh;
+    }
+
+    // Animated rain streaks on panoramic glass
+    vec2 glassUv = vec2(az * 1.4, elev);
+    float r1 = rainLayer(glassUv, 26.0, 0.85);
+    float r2 = rainLayer(glassUv + vec2(0.37, 0.19), 42.0, 1.25) * 0.65;
+    vec3 rainGlow = (vec3(0.35, 0.48, 0.68) + uAmbilightColor * 0.45) * (r1 + r2) * 0.28;
+
+    vec3 outsideCol = skyCol + rainGlow;
+    vec3 interiorCol = vec3(0.012, 0.012, 0.016) + uAmbilightColor * max(-dir.z, 0.0) * 0.08;
+    vec3 finalCol = mix(outsideCol, interiorCol, frameMask);
+
+    fragColor = vec4(finalCol, 1.0);
 }
 """
         }

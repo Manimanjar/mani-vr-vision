@@ -58,7 +58,17 @@ class VrPrefs(context: Context) {
             autoHideHandsInVideo = prefs.getBoolean(KEY_AUTO_HIDE_HANDS_VIDEO, defaults.autoHideHandsInVideo),
             restoreSessionOnLaunch = prefs.getBoolean(KEY_RESTORE_SESSION_ON_LAUNCH, defaults.restoreSessionOnLaunch),
             defaultBtAvSyncMs = prefs.getInt(KEY_DEFAULT_BT_AV_SYNC_MS, defaults.defaultBtAvSyncMs).coerceIn(-500, 500),
-            keyboardSoundEnabled = prefs.getBoolean(KEY_KEYBOARD_SOUND_ENABLED, defaults.keyboardSoundEnabled)
+            keyboardSoundEnabled = prefs.getBoolean(KEY_KEYBOARD_SOUND_ENABLED, defaults.keyboardSoundEnabled),
+            eyeSwap = prefs.getBoolean(KEY_EYE_SWAP, defaults.eyeSwap),
+            force2D = prefs.getBoolean(KEY_FORCE_2D, defaults.force2D),
+            cinemaContrast = prefs.getFloat(KEY_CINEMA_CONTRAST, defaults.cinemaContrast).coerceIn(0.5f, 1.5f),
+            cinemaSaturation = prefs.getFloat(KEY_CINEMA_SATURATION, defaults.cinemaSaturation).coerceIn(0.0f, 1.8f),
+            cinemaGamma = prefs.getFloat(KEY_CINEMA_GAMMA, defaults.cinemaGamma).coerceIn(0.6f, 1.6f),
+            aspectRatioMode = readEnum(KEY_ASPECT_RATIO_MODE, defaults.aspectRatioMode),
+            subtitleFontSizeSp = prefs.getFloat(KEY_SUBTITLE_FONT_SP, defaults.subtitleFontSizeSp).coerceIn(14f, 42f),
+            subtitleOffsetPitchDeg = prefs.getFloat(KEY_SUBTITLE_OFFSET_PITCH, defaults.subtitleOffsetPitchDeg).coerceIn(-12f, 12f),
+            subtitleBoxOpacity = prefs.getFloat(KEY_SUBTITLE_BOX_OPACITY, defaults.subtitleBoxOpacity).coerceIn(0f, 0.85f),
+            subtitleSyncSec = prefs.getFloat(KEY_SUBTITLE_SYNC_SEC, defaults.subtitleSyncSec).coerceIn(-10f, 10f)
         )
     }
 
@@ -98,6 +108,16 @@ class VrPrefs(context: Context) {
             .putBoolean(KEY_RESTORE_SESSION_ON_LAUNCH, config.restoreSessionOnLaunch)
             .putInt(KEY_DEFAULT_BT_AV_SYNC_MS, config.defaultBtAvSyncMs.coerceIn(-500, 500))
             .putBoolean(KEY_KEYBOARD_SOUND_ENABLED, config.keyboardSoundEnabled)
+            .putBoolean(KEY_EYE_SWAP, config.eyeSwap)
+            .putBoolean(KEY_FORCE_2D, config.force2D)
+            .putFloat(KEY_CINEMA_CONTRAST, config.cinemaContrast.coerceIn(0.5f, 1.5f))
+            .putFloat(KEY_CINEMA_SATURATION, config.cinemaSaturation.coerceIn(0.0f, 1.8f))
+            .putFloat(KEY_CINEMA_GAMMA, config.cinemaGamma.coerceIn(0.6f, 1.6f))
+            .putString(KEY_ASPECT_RATIO_MODE, config.aspectRatioMode.name)
+            .putFloat(KEY_SUBTITLE_FONT_SP, config.subtitleFontSizeSp.coerceIn(14f, 42f))
+            .putFloat(KEY_SUBTITLE_OFFSET_PITCH, config.subtitleOffsetPitchDeg.coerceIn(-12f, 12f))
+            .putFloat(KEY_SUBTITLE_BOX_OPACITY, config.subtitleBoxOpacity.coerceIn(0f, 0.85f))
+            .putFloat(KEY_SUBTITLE_SYNC_SEC, config.subtitleSyncSec.coerceIn(-10f, 10f))
             .apply()
     }
 
@@ -278,6 +298,28 @@ class VrPrefs(context: Context) {
         prefs.edit().remove(KEY_SESSION_RECOVERY_JSON).apply()
     }
 
+    fun getVaultPinHash(): String? =
+        prefs.getString(KEY_VAULT_PIN_HASH, null)
+
+    fun saveVaultPinHash(hash: String?) {
+        if (hash == null) {
+            prefs.edit().remove(KEY_VAULT_PIN_HASH).apply()
+        } else {
+            prefs.edit().putString(KEY_VAULT_PIN_HASH, hash).apply()
+        }
+    }
+
+    fun getLastSafTreeUri(): String? =
+        prefs.getString(KEY_LAST_SAF_TREE_URI, null)
+
+    fun saveLastSafTreeUri(uri: String?) {
+        if (uri.isNullOrBlank()) {
+            prefs.edit().remove(KEY_LAST_SAF_TREE_URI).apply()
+        } else {
+            prefs.edit().putString(KEY_LAST_SAF_TREE_URI, uri).apply()
+        }
+    }
+
     private fun resumeKey(uriKey: String): String =
         "$RESUME_PREFIX${uriKey.hashCode()}_${uriKey.length}"
 
@@ -336,5 +378,17 @@ class VrPrefs(context: Context) {
         private const val KEY_APP_FOLDERS_JSON = "app_library_folders_json"
         private const val KEY_APP_SORT_MODE = "app_library_sort_mode"
         private const val KEY_SESSION_RECOVERY_JSON = "session_recovery_json"
+        private const val KEY_EYE_SWAP = "cinema_eye_swap"
+        private const val KEY_FORCE_2D = "cinema_force_2d"
+        private const val KEY_CINEMA_CONTRAST = "cinema_contrast"
+        private const val KEY_CINEMA_SATURATION = "cinema_saturation"
+        private const val KEY_CINEMA_GAMMA = "cinema_gamma"
+        private const val KEY_ASPECT_RATIO_MODE = "cinema_aspect_ratio_mode"
+        private const val KEY_SUBTITLE_FONT_SP = "subtitle_font_size_sp"
+        private const val KEY_SUBTITLE_OFFSET_PITCH = "subtitle_offset_pitch_deg"
+        private const val KEY_SUBTITLE_BOX_OPACITY = "subtitle_box_opacity"
+        private const val KEY_SUBTITLE_SYNC_SEC = "subtitle_sync_sec"
+        private const val KEY_VAULT_PIN_HASH = "private_vault_pin_sha256"
+        private const val KEY_LAST_SAF_TREE_URI = "last_saf_otg_tree_uri"
     }
 }

@@ -602,15 +602,20 @@ class SettingsHubPanel(
         val body = tabContentContainer
 
         body.addView(SpatialUiStyle.sectionTitle(uiContext, "Spatial Environment (Worlds)"))
-        val envRow = LinearLayout(uiContext).apply { orientation = HORIZONTAL }
+        val envRow1 = LinearLayout(uiContext).apply { orientation = HORIZONTAL }
+        val envRow2 = LinearLayout(uiContext).apply { orientation = HORIZONTAL }
         val worlds = listOf(
             "AMOLED Void" to EnvironmentMode.AMOLED_VOID,
             "Cinema Hall" to EnvironmentMode.CINEMA_HALL,
             "Space Nebula" to EnvironmentMode.SPACE_NEBULA,
+            "Moon Surface" to EnvironmentMode.MOON_SURFACE,
+            "Starry Ocean" to EnvironmentMode.STARRY_OCEAN,
+            "Rainy Night" to EnvironmentMode.COZY_RAINY_NIGHT,
             "Passthrough" to EnvironmentMode.PASSTHROUGH
         )
-        for ((label, mode) in worlds) {
-            envRow.addView(
+        worlds.forEachIndexed { idx, (label, mode) ->
+            val targetRow = if (idx < 4) envRow1 else envRow2
+            targetRow.addView(
                 SpatialUiStyle.pillButton(uiContext, label, accent = config.environmentMode == mode) {
                     updateConfigLive(renderer.config.copy(environmentMode = mode))
                     renderer.syncPassthroughPowerState()
@@ -619,7 +624,8 @@ class SettingsHubPanel(
                 }
             )
         }
-        body.addView(envRow)
+        body.addView(envRow1)
+        body.addView(envRow2)
 
         body.addView(SpatialUiStyle.sectionTitle(uiContext, "Workspace Layout & Session"))
         val layoutRow = LinearLayout(uiContext).apply { orientation = HORIZONTAL }
