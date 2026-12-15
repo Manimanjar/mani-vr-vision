@@ -643,31 +643,7 @@ class HybridInputManager(
             HandTrackingController.MicrogestureDir.LEFT,
             HandTrackingController.MicrogestureDir.RIGHT -> {
                 val forward = dir == HandTrackingController.MicrogestureDir.RIGHT
-                val chromeHit = renderer.raycastChrome(rayOrigin, getPointerDir3(), tmpLocalXy)
-            ?.takeIf { it.second.name.startsWith("ACTION_") }
-        if (chromeHit != null) {
-            val key = "${chromeHit.first.id}:${chromeHit.second.name}"
-            if (key != dwellPanelId) {
-                dwellPanelId = key
-                dwellStartMs = now
-                dwellTriggered = false
-                renderer.gazeDwellProgress = 0f
-                return
-            }
-            if (!dwellTriggered) {
-                val elapsed = now - dwellStartMs
-                val progress = (elapsed.toFloat() / gazeDwellDurationMs).coerceIn(0f, 1f)
-                renderer.gazeDwellProgress = progress
-                if (progress >= 1f) {
-                    dwellTriggered = true
-                    renderer.gazeDwellProgress = 0f
-                    executeChromeAction(chromeHit.first, chromeHit.second)
-                }
-            }
-            return
-        }
-
-        val hit = raycastActivePointer(hitUv)
+                val hit = raycastActivePointer(hitUv)
                 val overBrowser = hit?.id == SpatialBrowserPanel.PANEL_ID ||
                     (browserPanel.panel.visible && !cinemaManager.isVideoActive)
                 if (overBrowser) {
