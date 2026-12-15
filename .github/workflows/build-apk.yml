@@ -1,4 +1,4 @@
-name: Build Debug APK
+name: Build & Release Signed APK
 
 on:
   push:
@@ -29,20 +29,65 @@ jobs:
       - name: Download MediaPipe hand_landmarker.task
         run: mkdir -p app/src/main/assets && curl -fSL https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task -o app/src/main/assets/hand_landmarker.task
 
-      - name: Build Debug APK
-        run: gradle assembleDebug --stacktrace
+      - name: Prepare Release Signing Keystore
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          KS_FILE="${{ github.workspace }}/release.jks"
+          if [ -n "$KEYSTORE_BASE64" ]; then
+            echo "$KEYSTORE_BASE64" | base64 -d > "$KS_FILE"
+            echo "KEYSTORE_FILE=$KS_FILE" >> "$GITHUB_ENV"
+            echo "KEYSTORE_PASSWORD=$KEYSTORE_PASSWORD" >> "$GITHUB_ENV"
+            echo "KEY_ALIAS=$KEY_ALIAS" >> "$GITHUB_ENV"
+            echo "KEY_PASSWORD=$KEY_PASSWORD" >> "$GITHUB_ENV"
+          else
+            keytool -genkeypair -v \
+              -keystore "$KS_FILE" \
+              -keyalg RSA -keysize 2048 -validity 10000 \
+              -alias manivr \
+              -storepass manivr_release_2026 \
+              -keypass manivr_release_2026 \
+              -dname "CN=Mani VR Vision, OU=XR, O=Manimanjar, L=IN, S=PB, C=IN"
+            echo "KEYSTORE_FILE=$KS_FILE" >> "$GITHUB_ENV"
+            echo "KEYSTORE_PASSWORD=manivr_release_2026" >> "$GITHUB_ENV"
+            echo "KEY_ALIAS=manivr" >> "$GITHUB_ENV"
+            echo "KEY_PASSWORD=manivr_release_2026" >> "$GITHUB_ENV"
+          fi
 
-      - name: Upload Debug APK
+      - name: Build Debug & Signed Release APKs
+        run: gradle assembleDebug assembleRelease --stacktrace
+
+      - name: Verify Signed Release APK
+        run: |
+          APKSIGNER=$(find "$ANDROID_HOME/build-tools" -name apksigner | sort -V | tail -n 1)
+          "$APKSIGNER" verify --verbose app/build/outputs/apk/release/app-release.apk
+
+      - name: Upload Build Artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: Mani-VR-Vision-Debug-APK
-          path: app/build/outputs/apk/debug/app-debug.apk
+          name: Mani-VR-Vision-v1.1.0-APKs
+          path: |
+            app/build/outputs/apk/release/app-release.apk
+            app/build/outputs/apk/debug/app-debug.apk
 
-      - name: Publish APK to GitHub Releases
+      - name: Publish Signed Release & Debug APK to GitHub Releases
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
+          cp app/build/outputs/apk/release/app-release.apk Mani-VR-Vision-v1.1.0-signed.apk
           cp app/build/outputs/apk/debug/app-debug.apk Mani-VR-Vision-debug.apk
+
+          if gh release view v1.1.0 >/dev/null 2>&1; then
+            gh release upload v1.1.0 Mani-VR-Vision-v1.1.0-signed.apk Mani-VR-Vision-debug.apk --clobber
+          else
+            gh release create v1.1.0 Mani-VR-Vision-v1.1.0-signed.apk Mani-VR-Vision-debug.apk \
+              --title "Mani VR Vision v1.1.0 (Signed Release)" \
+              --notes "Signed arm64-v8a release v1.1.0 (versionCode 2) from main (${{ github.sha }})"
+          fi
+
           if gh release view latest-debug >/dev/null 2>&1; then
             gh release upload latest-debug Mani-VR-Vision-debug.apk --clobber
           else

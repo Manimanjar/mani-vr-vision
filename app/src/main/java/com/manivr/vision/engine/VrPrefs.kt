@@ -320,6 +320,24 @@ class VrPrefs(context: Context) {
         }
     }
 
+    fun saveStickyNotesJson(json: String) {
+        prefs.edit().putString(KEY_STICKY_NOTES_JSON, json).apply()
+    }
+
+    fun loadStickyNotesJson(): String? =
+        prefs.getString(KEY_STICKY_NOTES_JSON, null)
+
+    fun clearStickyNotesJson() {
+        prefs.edit().remove(KEY_STICKY_NOTES_JSON).apply()
+    }
+
+    fun isRecorderMicEnabled(): Boolean =
+        prefs.getBoolean(KEY_RECORDER_MIC_ENABLED, true)
+
+    fun setRecorderMicEnabled(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_RECORDER_MIC_ENABLED, enabled).apply()
+    }
+
     private fun resumeKey(uriKey: String): String =
         "$RESUME_PREFIX${uriKey.hashCode()}_${uriKey.length}"
 
@@ -390,5 +408,7 @@ class VrPrefs(context: Context) {
         private const val KEY_SUBTITLE_SYNC_SEC = "subtitle_sync_sec"
         private const val KEY_VAULT_PIN_HASH = "private_vault_pin_sha256"
         private const val KEY_LAST_SAF_TREE_URI = "last_saf_otg_tree_uri"
+        private const val KEY_STICKY_NOTES_JSON = "spatial_sticky_notes_json"
+        private const val KEY_RECORDER_MIC_ENABLED = "recorder_mic_enabled"
     }
 }

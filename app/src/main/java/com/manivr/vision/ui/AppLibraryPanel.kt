@@ -336,6 +336,9 @@ class AppLibraryPanel(
             LibraryEntry("vr:popgame", "Balloon Pop Game", "Native VR • 60s Arcade", AppKind.VR_NATIVE),
             LibraryEntry("vr:clock", "Clock Widget", "Native VR • Floating Widget", AppKind.VR_NATIVE),
             LibraryEntry("vr:weather", "Weather Widget", "Native VR • Floating Widget", AppKind.VR_NATIVE),
+            LibraryEntry("vr:sticky", "Sticky Notes", "Native VR • 3D Notes (Up to 6)", AppKind.VR_NATIVE),
+            LibraryEntry("vr:utilities", "Calculator & Timer", "Native VR • Pomodoro & Calc", AppKind.VR_NATIVE),
+            LibraryEntry("vr:record", "In-VR Screen Recorder", "Native VR • 1080p MP4 Capture", AppKind.VR_NATIVE),
             LibraryEntry("vr:guide", "Controls Guide", "Native VR • Quick Reference", AppKind.VR_NATIVE),
             LibraryEntry("vr:settings", "Settings Hub", "Native VR • Optics & System", AppKind.VR_NATIVE),
             LibraryEntry("vr:tutorial", "30s Calibration Tutorial", "Native VR • Walkthrough", AppKind.VR_NATIVE)

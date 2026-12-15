@@ -201,6 +201,7 @@ class SpatialRenderer(
     private val tmpVec4In = FloatArray(4)
     private val tmpVec4Out = FloatArray(4)
     private val tmpChromeXy = FloatArray(2)
+    private val tmpChromeMetrics = FloatArray(4)
 
     enum class InteractionMode {
         UI,
@@ -1013,7 +1014,7 @@ class SpatialRenderer(
         GLES30.glBindVertexArray(hudVaoId)
         GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, hudVboId)
 
-        val metrics = FloatArray(4)
+        val metrics = tmpChromeMetrics
         for (panel in panels) {
             if (!panel.visible) continue
             if (panel.id == "cinema_subtitles") continue

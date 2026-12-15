@@ -8,6 +8,7 @@ import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.graphics.Color
 import android.graphics.drawable.GradientDrawable
+import android.hardware.display.DisplayManager
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import android.opengl.GLSurfaceView
@@ -42,6 +43,7 @@ import com.manivr.vision.cinema.PrivateVaultManager
 import com.manivr.vision.cinema.SpatialPhotoViewer
 import com.manivr.vision.cinema.WifiMediaServer
 import com.manivr.vision.engine.EnvironmentMode
+import com.manivr.vision.engine.InVrScreenRecorder
 import com.manivr.vision.engine.InputMode
 import com.manivr.vision.engine.OrientationTracker
 import com.manivr.vision.engine.PassthroughController
@@ -63,6 +65,8 @@ import com.manivr.vision.ui.SpatialDockPanel
 import com.manivr.vision.ui.VirtualPanelHost
 import com.manivr.vision.widgets.ClockWidgetPanel
 import com.manivr.vision.widgets.ControlsGuidePanel
+import com.manivr.vision.widgets.SpatialStickyNotes
+import com.manivr.vision.widgets.UtilityWidgetsPanel
 import com.manivr.vision.widgets.WeatherWidgetPanel
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -90,6 +94,9 @@ class MainActivity : AppCompatActivity() {
     private lateinit var clockWidget: ClockWidgetPanel
     private lateinit var weatherWidget: WeatherWidgetPanel
     private lateinit var controlsGuide: ControlsGuidePanel
+    private lateinit var stickyNotes: SpatialStickyNotes
+    private lateinit var utilityWidgets: UtilityWidgetsPanel
+    private lateinit var screenRecorder: InVrScreenRecorder
     private lateinit var airDrawingSystem: AirDrawingSystem
     private lateinit var balloonPopGame: BalloonPopGame
     private lateinit var hybridInputManager: HybridInputManager
@@ -101,8 +108,23 @@ class MainActivity : AppCompatActivity() {
     private lateinit var overlayBar: LinearLayout
     private lateinit var btnSbsMono: Button
     private lateinit var btnEnv: Button
+    private lateinit var btnRecOverlay: Button
     private lateinit var hudStatusPillLeft: TextView
     private lateinit var hudStatusPillRight: TextView
+    private lateinit var recBadgeLeft: TextView
+    private lateinit var recBadgeRight: TextView
+    private var recPulseBright: Boolean = true
+    private val recPulseRunnable = object : Runnable {
+        override fun run() {
+            if (::screenRecorder.isInitialized && screenRecorder.isRecording) {
+                recPulseBright = !recPulseBright
+                val alpha = if (recPulseBright) 1.0f else 0.35f
+                recBadgeLeft.alpha = alpha
+                recBadgeRight.alpha = alpha
+                uiHandler.postDelayed(this, 500L)
+            }
+        }
+    }
 
     private var lastHandCount: Int = 0
     private var lastHandFps: Int = 0
@@ -137,6 +159,14 @@ class MainActivity : AppCompatActivity() {
     private var isTouchRotatingObj: Boolean = false
 
     private val uiHandler = Handler(Looper.getMainLooper())
+    private var displayManager: DisplayManager? = null
+    private val displayListener = object : DisplayManager.DisplayListener {
+        override fun onDisplayAdded(displayId: Int) = Unit
+        override fun onDisplayRemoved(displayId: Int) = Unit
+        override fun onDisplayChanged(displayId: Int) {
+            updateDisplayRotation()
+        }
+    }
     private val hideOverlayRunnable = Runnable { hideOverlayNow() }
     private val hudTimeFmt = SimpleDateFormat("HH:mm", Locale.getDefault())
     private val hudTickerRunnable = object : Runnable {
@@ -293,6 +323,17 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private val screenCaptureLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        val data = result.data
+        if (result.resultCode == RESULT_OK && data != null) {
+            screenRecorder.startWithProjectionResult(result.resultCode, data)
+        } else {
+            dockPanel.showStatusToast("Screen recording cancelled")
+        }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
@@ -366,6 +407,35 @@ class MainActivity : AppCompatActivity() {
             onLayoutChanged = { saveAllLayouts() }
         )
         controlsGuide = ControlsGuidePanel(this, spatialRenderer) { saveAllLayouts() }
+        stickyNotes = SpatialStickyNotes(
+            context = this,
+            renderer = spatialRenderer,
+            vrPrefs = vrPrefs,
+            onStatusToast = { msg -> dockPanel.showStatusToast(msg) },
+            onLayoutChanged = { saveAllLayouts() }
+        )
+        utilityWidgets = UtilityWidgetsPanel(
+            context = this,
+            renderer = spatialRenderer,
+            onStatusToast = { msg -> dockPanel.showStatusToast(msg) },
+            onLayoutChanged = { saveAllLayouts() }
+        )
+        screenRecorder = InVrScreenRecorder(
+            context = this,
+            vrPrefs = vrPrefs,
+            onStatusToast = { msg -> dockPanel.showStatusToast(msg) }
+        )
+        screenRecorder.onStateChanged = { recording ->
+            uiHandler.post {
+                updateRecHudIndicator(recording)
+                if (::dockPanel.isInitialized) {
+                    dockPanel.refreshDockStates(handTrackingController.isEnabled && !handTrackingController.isSleeping)
+                }
+                if (::btnRecOverlay.isInitialized) {
+                    btnRecOverlay.text = if (recording) "Stop Rec" else "Rec"
+                }
+            }
+        }
 
         airDrawingSystem = AirDrawingSystem(this, spatialRenderer, vrPrefs) { entering ->
             if (entering) {
@@ -420,6 +490,11 @@ class MainActivity : AppCompatActivity() {
             },
             onToggleClock = { clockWidget.toggleVisibility() },
             onToggleWeather = { weatherWidget.toggleVisibility() },
+            onToggleStickyNotes = { stickyNotes.spawnOrToggleFromMenu() },
+            onToggleUtilities = { utilityWidgets.toggleVisibility() },
+            onToggleRecord = { toggleScreenRecording() },
+            onToggleRecordAudio = { screenRecorder.toggleMicAudio() },
+            isRecordingProvider = { ::screenRecorder.isInitialized && screenRecorder.isRecording },
             onToggleGuide = { controlsGuide.toggleVisibility() },
             onToggleDrawMode = {
                 val fwd = FloatArray(3)
@@ -508,6 +583,8 @@ class MainActivity : AppCompatActivity() {
         dockPanel.registerExtraHost(clockWidget.host)
         dockPanel.registerExtraHost(weatherWidget.host)
         dockPanel.registerExtraHost(controlsGuide.host)
+        stickyNotes.getAllHosts().forEach { dockPanel.registerExtraHost(it) }
+        dockPanel.registerExtraHost(utilityWidgets.host)
         dockPanel.registerExtraHost(airDrawingSystem.toolbarHost)
         dockPanel.registerExtraHost(balloonPopGame.hudHost)
         dockPanel.registerExtraHost(onboardingTutorial.host)
@@ -599,6 +676,8 @@ class MainActivity : AppCompatActivity() {
                 clockWidget.attachIfReady()
                 weatherWidget.attachIfReady()
                 controlsGuide.attachIfReady()
+                stickyNotes.attachIfReady()
+                utilityWidgets.attachIfReady()
                 airDrawingSystem.attachIfReady()
                 balloonPopGame.attachIfReady()
                 onboardingTutorial.attachIfReady()
@@ -650,10 +729,32 @@ class MainActivity : AppCompatActivity() {
             }
             hudStatusPillLeft = buildHudStatusPill()
             hudStatusPillRight = buildHudStatusPill()
+            recBadgeLeft = buildRecBadge()
+            recBadgeRight = buildRecBadge()
+
+            val leftRow = LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                addView(hudStatusPillLeft)
+                addView(recBadgeLeft, LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply { leftMargin = dp(8) })
+            }
+            val rightRow = LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                addView(hudStatusPillRight)
+                addView(recBadgeRight, LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply { leftMargin = dp(8) })
+            }
+
             val leftWrap = FrameLayout(this@MainActivity).apply {
                 layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
                 addView(
-                    hudStatusPillLeft,
+                    leftRow,
                     FrameLayout.LayoutParams(
                         FrameLayout.LayoutParams.WRAP_CONTENT,
                         FrameLayout.LayoutParams.WRAP_CONTENT,
@@ -664,7 +765,7 @@ class MainActivity : AppCompatActivity() {
             val rightWrap = FrameLayout(this@MainActivity).apply {
                 layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
                 addView(
-                    hudStatusPillRight,
+                    rightRow,
                     FrameLayout.LayoutParams(
                         FrameLayout.LayoutParams.WRAP_CONTENT,
                         FrameLayout.LayoutParams.WRAP_CONTENT,
@@ -732,6 +833,9 @@ class MainActivity : AppCompatActivity() {
             }
             RadialAppRing.RingAction.WEATHER -> weatherWidget.toggleVisibility()
             RadialAppRing.RingAction.CLOCK -> clockWidget.toggleVisibility()
+            RadialAppRing.RingAction.STICKY_NOTES -> stickyNotes.spawnOrToggleFromMenu()
+            RadialAppRing.RingAction.UTILITIES -> utilityWidgets.toggleVisibility()
+            RadialAppRing.RingAction.RECORD -> toggleScreenRecording()
             RadialAppRing.RingAction.SNAPSHOT -> {
                 spatialRenderer.requestSnapshot()
                 dockPanel.showStatusToast("Capturing VR Snapshot...")
@@ -1081,7 +1185,53 @@ class MainActivity : AppCompatActivity() {
 
         hudStatusPillLeft.text = text
         hudStatusPillRight.text = text
-        (hudStatusPillRight.parent as? View)?.visibility = if (sbs) View.VISIBLE else View.GONE
+        (hudStatusPillRight.parent?.parent as? View)?.visibility = if (sbs) View.VISIBLE else View.GONE
+    }
+
+    private fun buildRecBadge(): TextView {
+        val bg = GradientDrawable().apply {
+            setColor(Color.argb(215, 165, 24, 34))
+            cornerRadius = dp(12).toFloat()
+            setStroke(dp(1), Color.argb(220, 255, 120, 120))
+        }
+        return TextView(this).apply {
+            background = bg
+            setTextColor(Color.WHITE)
+            textSize = 11f
+            typeface = android.graphics.Typeface.DEFAULT_BOLD
+            text = "● REC 00:00"
+            val ph = dp(8)
+            val pv = dp(4)
+            setPadding(ph, pv, ph, pv)
+            visibility = View.GONE
+        }
+    }
+
+    private fun updateRecHudIndicator(recording: Boolean) {
+        if (!::recBadgeLeft.isInitialized) return
+        if (recording) {
+            val label = "● REC ${screenRecorder.formattedElapsed()}"
+            recBadgeLeft.text = label
+            recBadgeRight.text = label
+            recBadgeLeft.visibility = View.VISIBLE
+            recBadgeRight.visibility = View.VISIBLE
+            uiHandler.removeCallbacks(recPulseRunnable)
+            uiHandler.post(recPulseRunnable)
+        } else {
+            uiHandler.removeCallbacks(recPulseRunnable)
+            recBadgeLeft.alpha = 1f
+            recBadgeRight.alpha = 1f
+            recBadgeLeft.visibility = View.GONE
+            recBadgeRight.visibility = View.GONE
+        }
+    }
+
+    private fun toggleScreenRecording() {
+        if (screenRecorder.isRecording) {
+            screenRecorder.stopRecording()
+        } else {
+            screenCaptureLauncher.launch(screenRecorder.createCaptureIntent())
+        }
     }
 
     private fun buildCornerOverlay(): LinearLayout {
@@ -1133,11 +1283,17 @@ class MainActivity : AppCompatActivity() {
             scheduleOverlayHide()
         }
 
+        btnRecOverlay = createOverlayButton("Rec") {
+            toggleScreenRecording()
+            scheduleOverlayHide()
+        }
+
         container.addView(btnSbsMono)
         container.addView(btnRecenter)
         container.addView(btnLying)
         container.addView(btnEnv)
         container.addView(btnDock)
+        container.addView(btnRecOverlay)
         return container
     }
 
@@ -1211,6 +1367,10 @@ class MainActivity : AppCompatActivity() {
         super.onResume()
         hideSystemBars()
         updateDisplayRotation()
+        if (displayManager == null) {
+            displayManager = getSystemService(Context.DISPLAY_SERVICE) as? DisplayManager
+        }
+        displayManager?.registerDisplayListener(displayListener, uiHandler)
         registerReceiver(batteryReceiver, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
         uiHandler.removeCallbacks(hudTickerRunnable)
         uiHandler.post(hudTickerRunnable)
@@ -1229,6 +1389,8 @@ class MainActivity : AppCompatActivity() {
         clockWidget.attachIfReady()
         weatherWidget.attachIfReady()
         controlsGuide.attachIfReady()
+        stickyNotes.attachIfReady()
+        utilityWidgets.attachIfReady()
         airDrawingSystem.attachIfReady()
         balloonPopGame.attachIfReady()
         onboardingTutorial.attachIfReady()
@@ -1240,6 +1402,7 @@ class MainActivity : AppCompatActivity() {
         uiHandler.removeCallbacks(gazeDwellRunnable)
         Choreographer.getInstance().removeFrameCallback(fpsFrameCallback)
         runCatching { unregisterReceiver(batteryReceiver) }
+        runCatching { displayManager?.unregisterDisplayListener(displayListener) }
         saveAllLayouts()
         vrPrefs.save(spatialRenderer.config)
         hybridInputManager.stop()
@@ -1252,8 +1415,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
-        uiHandler.removeCallbacks(hideOverlayRunnable)
-        uiHandler.removeCallbacks(hudTickerRunnable)
+        uiHandler.removeCallbacksAndMessages(null)
         hybridInputManager.stop()
         handTrackingController.release()
         voiceCommandController.release()
@@ -1261,6 +1423,9 @@ class MainActivity : AppCompatActivity() {
         clockWidget.release()
         weatherWidget.release()
         controlsGuide.release()
+        stickyNotes.release()
+        utilityWidgets.release()
+        screenRecorder.release()
         airDrawingSystem.release()
         balloonPopGame.release()
         onboardingTutorial.release()

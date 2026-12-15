@@ -58,6 +58,11 @@ class SpatialDockPanel(
     private val onSnapshot: () -> Unit,
     private val onToggleClock: () -> Unit,
     private val onToggleWeather: () -> Unit,
+    private val onToggleStickyNotes: () -> Unit,
+    private val onToggleUtilities: () -> Unit,
+    private val onToggleRecord: () -> Unit,
+    private val onToggleRecordAudio: () -> Boolean,
+    private val isRecordingProvider: () -> Boolean,
     private val onToggleGuide: () -> Unit,
     private val onToggleDrawMode: () -> Unit,
     private val onSpawn3DObject: () -> Unit,
@@ -174,6 +179,7 @@ class SpatialDockPanel(
     private var dockWorldsBtn: Button? = null
     private var dockSbsBtn: Button? = null
     private var dockHandsBtn: Button? = null
+    private var dockRecBtn: Button? = null
     private var dockStatusLabel: TextView? = null
     private var settingsHubView: SettingsHubPanel? = null
     private var appLibraryView: AppLibraryPanel? = null
@@ -429,6 +435,9 @@ class SpatialDockPanel(
             dockSbsBtn?.text = if (renderer.config.sbsEnabled) "VR: SBS" else "VR: Mono"
             dockWorldsBtn?.text = "Worlds: ${shortEnv(renderer.config.environmentMode)}"
             dockHandsBtn?.text = if (handsActive) "Hands: ON" else "Hands: OFF"
+            val rec = isRecordingProvider()
+            dockRecBtn?.text = if (rec) "⏹ Stop" else "⏺ Rec"
+            dockRecBtn?.setBackgroundColor(if (rec) Color.rgb(176, 36, 46) else Color.rgb(38, 50, 76))
         }
     }
 
@@ -474,6 +483,9 @@ class SpatialDockPanel(
             "vr:popgame" -> onTogglePopGame()
             "vr:clock" -> onToggleClock()
             "vr:weather" -> onToggleWeather()
+            "vr:sticky" -> onToggleStickyNotes()
+            "vr:utilities" -> onToggleUtilities()
+            "vr:record" -> onToggleRecord()
             "vr:guide" -> onToggleGuide()
             "vr:settings" -> openSettingsHub()
             "vr:tutorial" -> onLaunchTutorial()
@@ -604,6 +616,8 @@ class SpatialDockPanel(
 
         row1.addView(dockTileButton(ctx, "Clock") { onToggleClock() })
         row1.addView(dockTileButton(ctx, "Weather") { onToggleWeather() })
+        row1.addView(dockTileButton(ctx, "Notes", fillColor = Color.rgb(118, 92, 24)) { onToggleStickyNotes() })
+        row1.addView(dockTileButton(ctx, "Calc/Timer", fillColor = Color.rgb(34, 96, 114)) { onToggleUtilities() })
         row1.addView(dockTileButton(ctx, "Draw", fillColor = Color.rgb(42, 92, 138)) { onToggleDrawMode() })
         row1.addView(dockTileButton(ctx, "3D Obj", fillColor = Color.rgb(92, 54, 148)) { onSpawn3DObject() })
         row1.addView(dockTileButton(ctx, "Pop Game", fillColor = Color.rgb(154, 48, 108)) { onTogglePopGame() })
@@ -679,6 +693,19 @@ class SpatialDockPanel(
         row2.addView(dockTileButton(ctx, "Snap") {
             onSnapshot()
         })
+
+        val recBtn = dockTileButton(ctx, if (isRecordingProvider()) "⏹ Stop" else "⏺ Rec") {
+            onToggleRecord()
+        }
+        dockRecBtn = recBtn
+        row2.addView(recBtn)
+
+        var recMicBtn: Button? = null
+        recMicBtn = dockTileButton(ctx, if (vrPrefs.isRecorderMicEnabled()) "Rec: Mic" else "Rec: Mute") {
+            val micOn = onToggleRecordAudio()
+            recMicBtn?.text = if (micOn) "Rec: Mic" else "Rec: Mute"
+        }
+        row2.addView(recMicBtn)
 
         val handsBtn = dockTileButton(ctx, "Hands: ON", accent = true) {
             val active = onToggleHands()
