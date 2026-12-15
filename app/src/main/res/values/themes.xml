@@ -1,0 +1,11 @@
+<resources>
+    <style name="Theme.ManiVRVision" parent="Theme.Material3.Dark.NoActionBar">
+        <item name="android:windowBackground">@android:color/black</item>
+    </style>
+
+    <style name="Theme.ManiVRVision.Fullscreen" parent="Theme.ManiVRVision">
+        <item name="android:windowFullscreen">true</item>
+        <item name="android:windowLayoutInDisplayCutoutMode">shortEdges</item>
+        <item name="android:windowNoTitle">true</item>
+    </style>
+</resources>

@@ -1,0 +1,308 @@
+package com.manivr.vision.ui
+
+import android.app.Presentation
+import android.content.Context
+import android.graphics.Color
+import android.graphics.drawable.ColorDrawable
+import android.graphics.drawable.GradientDrawable
+import android.hardware.display.DisplayManager
+import android.hardware.display.VirtualDisplay
+import android.os.Handler
+import android.os.Looper
+import android.os.SystemClock
+import android.view.Gravity
+import android.view.InputDevice
+import android.view.KeyEvent
+import android.view.MotionEvent
+import android.view.Surface
+import android.view.View
+import android.view.WindowManager
+import android.widget.Button
+import android.widget.EditText
+import android.widget.FrameLayout
+import android.widget.LinearLayout
+import com.manivr.vision.engine.SpatialPanel
+
+class VirtualPanelHost(
+    private val appContext: Context,
+    val panel: SpatialPanel,
+    val virtualWidth: Int = 1280,
+    val virtualHeight: Int = 720,
+    private val densityDpi: Int = 240,
+    private val transparentBackground: Boolean = false,
+    private val contentFactory: (Context, VirtualPanelHost) -> View
+) {
+    private val displayManager =
+        appContext.getSystemService(Context.DISPLAY_SERVICE) as DisplayManager
+    private val mainHandler = Handler(Looper.getMainLooper())
+
+    private var virtualDisplay: VirtualDisplay? = null
+    private var presentation: Presentation? = null
+    private var attachedSurface: Surface? = null
+    private var rootContainer: FrameLayout? = null
+    private var keyboardContainer: LinearLayout? = null
+    private var activeInputTarget: EditText? = null
+    private var onKeyboardSubmit: ((String) -> Unit)? = null
+
+    private var activeDownTime: Long = 0L
+
+    fun attach() {
+        runOnMain {
+            val surface = panel.surface ?: return@runOnMain
+            if (attachedSurface === surface && presentation != null) return@runOnMain
+
+            releaseInternal()
+
+            panel.surfaceTexture?.setDefaultBufferSize(virtualWidth, virtualHeight)
+            val flags = DisplayManager.VIRTUAL_DISPLAY_FLAG_OWN_CONTENT_ONLY or
+                DisplayManager.VIRTUAL_DISPLAY_FLAG_PRESENTATION
+
+            val vd = displayManager.createVirtualDisplay(
+                "ManiVR_${panel.id}",
+                virtualWidth,
+                virtualHeight,
+                densityDpi,
+                surface,
+                flags
+            )
+            virtualDisplay = vd
+            attachedSurface = surface
+
+            val pres = object : Presentation(appContext, vd.display) {
+                override fun onCreate(savedInstanceState: android.os.Bundle?) {
+                    super.onCreate(savedInstanceState)
+                    window?.apply {
+                        setBackgroundDrawable(
+                            ColorDrawable(
+                                if (transparentBackground) Color.TRANSPARENT else Color.rgb(12, 16, 26)
+                            )
+                        )
+                        clearFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND)
+                        addFlags(WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED)
+                    }
+
+                    val root = FrameLayout(context)
+                    rootContainer = root
+                    val content = contentFactory(context, this@VirtualPanelHost)
+                    root.addView(
+                        content,
+                        FrameLayout.LayoutParams(
+                            FrameLayout.LayoutParams.MATCH_PARENT,
+                            FrameLayout.LayoutParams.MATCH_PARENT
+                        )
+                    )
+                    val kb = buildSoftKeyboard(context)
+                    kb.visibility = View.GONE
+                    keyboardContainer = kb
+                    root.addView(
+                        kb,
+                        FrameLayout.LayoutParams(
+                            FrameLayout.LayoutParams.MATCH_PARENT,
+                            FrameLayout.LayoutParams.WRAP_CONTENT,
+                            Gravity.BOTTOM
+                        )
+                    )
+                    setContentView(root)
+                }
+            }
+            presentation = pres
+            pres.show()
+        }
+    }
+
+    fun release() {
+        runOnMain {
+            releaseInternal()
+        }
+    }
+
+    private fun releaseInternal() {
+        presentation?.dismiss()
+        presentation = null
+        virtualDisplay?.release()
+        virtualDisplay = null
+        attachedSurface = null
+        rootContainer = null
+        keyboardContainer = null
+    }
+
+    fun dispatchTouchUV(u: Float, v: Float, action: Int) {
+        val px = u.coerceIn(0f, 1f) * virtualWidth
+        val py = (1f - v.coerceIn(0f, 1f)) * virtualHeight
+        runOnMain {
+            val pres = presentation ?: return@runOnMain
+            val now = SystemClock.uptimeMillis()
+            if (action == MotionEvent.ACTION_DOWN) {
+                activeDownTime = now
+            }
+            val downTime = if (activeDownTime > 0L) activeDownTime else now
+            val event = MotionEvent.obtain(downTime, now, action, px, py, 0)
+            event.source = InputDevice.SOURCE_TOUCHSCREEN
+            pres.dispatchTouchEvent(event)
+            event.recycle()
+            if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
+                activeDownTime = 0L
+            }
+        }
+    }
+
+    fun dispatchTapUV(u: Float, v: Float) {
+        dispatchTouchUV(u, v, MotionEvent.ACTION_DOWN)
+        mainHandler.postDelayed({
+            dispatchTouchUV(u, v, MotionEvent.ACTION_UP)
+        }, 45L)
+    }
+
+    fun dispatchScrollUV(u: Float, v: Float, vScroll: Float, hScroll: Float = 0f) {
+        val px = u.coerceIn(0f, 1f) * virtualWidth
+        val py = (1f - v.coerceIn(0f, 1f)) * virtualHeight
+        runOnMain {
+            val pres = presentation ?: return@runOnMain
+            val now = SystemClock.uptimeMillis()
+            val props = arrayOf(MotionEvent.PointerProperties().apply {
+                id = 0
+                toolType = MotionEvent.TOOL_TYPE_MOUSE
+            })
+            val coords = arrayOf(MotionEvent.PointerCoords().apply {
+                x = px
+                y = py
+                setAxisValue(MotionEvent.AXIS_VSCROLL, vScroll)
+                setAxisValue(MotionEvent.AXIS_HSCROLL, hScroll)
+            })
+            val event = MotionEvent.obtain(
+                now, now, MotionEvent.ACTION_SCROLL,
+                1, props, coords, 0, 0, 1f, 1f, 0, 0,
+                InputDevice.SOURCE_MOUSE, 0
+            )
+            pres.dispatchGenericMotionEvent(event)
+            event.recycle()
+        }
+    }
+
+    fun showSoftKeyboard(target: EditText?, onSubmit: ((String) -> Unit)? = null) {
+        runOnMain {
+            activeInputTarget = target
+            onKeyboardSubmit = onSubmit
+            keyboardContainer?.visibility = View.VISIBLE
+        }
+    }
+
+    fun hideSoftKeyboard() {
+        runOnMain {
+            keyboardContainer?.visibility = View.GONE
+        }
+    }
+
+    private fun buildSoftKeyboard(ctx: Context): LinearLayout {
+        val bg = GradientDrawable().apply {
+            setColor(Color.argb(242, 16, 22, 34))
+            setStroke(2, Color.argb(120, 90, 190, 255))
+        }
+        val kb = LinearLayout(ctx).apply {
+            orientation = LinearLayout.VERTICAL
+            background = bg
+            setPadding(12, 10, 12, 10)
+        }
+
+        val rows = listOf(
+            listOf("1", "2", "3", "4", "5", "6", "7", "8", "9", "0", "-", "/"),
+            listOf("q", "w", "e", "r", "t", "y", "u", "i", "o", "p", ":", "."),
+            listOf("a", "s", "d", "f", "g", "h", "j", "k", "l", "?", "=", "&"),
+            listOf("z", "x", "c", "v", "b", "n", "m", ".com", "SPACE", "DEL", "GO", "HIDE")
+        )
+
+        for (rowKeys in rows) {
+            val row = LinearLayout(ctx).apply {
+                orientation = LinearLayout.HORIZONTAL
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply { setMargins(0, 3, 0, 3) }
+            }
+            for (key in rowKeys) {
+                val weight = when (key) {
+                    "SPACE" -> 2.2f
+                    "GO", "DEL", "HIDE", ".com" -> 1.4f
+                    else -> 1f
+                }
+                val btn = Button(ctx).apply {
+                    text = key
+                    textSize = 12f
+                    isAllCaps = false
+                    setTextColor(Color.WHITE)
+                    setBackgroundColor(
+                        when (key) {
+                            "GO" -> Color.rgb(34, 128, 220)
+                            "DEL" -> Color.rgb(140, 48, 56)
+                            "HIDE" -> Color.rgb(60, 68, 84)
+                            else -> Color.rgb(36, 44, 62)
+                        }
+                    )
+                    setPadding(4, 6, 4, 6)
+                    minHeight = 0
+                    minimumHeight = 0
+                    minWidth = 0
+                    minimumWidth = 0
+                    layoutParams = LinearLayout.LayoutParams(
+                        0,
+                        LinearLayout.LayoutParams.WRAP_CONTENT,
+                        weight
+                    ).apply { setMargins(3, 0, 3, 0) }
+                    setOnClickListener { handleKeyPress(key) }
+                }
+                row.addView(btn)
+            }
+            kb.addView(row)
+        }
+        return kb
+    }
+
+    private fun handleKeyPress(key: String) {
+        val target = activeInputTarget
+        when (key) {
+            "HIDE" -> hideSoftKeyboard()
+            "GO" -> {
+                val text = target?.text?.toString().orEmpty()
+                onKeyboardSubmit?.invoke(text)
+                if (target == null) {
+                    presentation?.dispatchKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_ENTER))
+                    presentation?.dispatchKeyEvent(KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_ENTER))
+                }
+                hideSoftKeyboard()
+            }
+            "DEL" -> {
+                if (target != null) {
+                    val len = target.text?.length ?: 0
+                    if (len > 0) {
+                        target.text?.delete(len - 1, len)
+                    }
+                } else {
+                    presentation?.dispatchKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_DEL))
+                    presentation?.dispatchKeyEvent(KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_DEL))
+                }
+            }
+            "SPACE" -> insertText(" ")
+            else -> insertText(key)
+        }
+    }
+
+    private fun insertText(txt: String) {
+        val target = activeInputTarget
+        if (target != null) {
+            val pos = target.selectionStart.coerceAtLeast(0)
+            target.text?.insert(pos, txt)
+        } else {
+            val events = android.view.KeyCharacterMap.load(android.view.KeyCharacterMap.VIRTUAL_KEYBOARD)
+                .getEvents(txt.toCharArray())
+            events?.forEach { presentation?.dispatchKeyEvent(it) }
+        }
+    }
+
+    private fun runOnMain(block: () -> Unit) {
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            block()
+        } else {
+            mainHandler.post(block)
+        }
+    }
+}

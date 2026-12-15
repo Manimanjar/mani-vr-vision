@@ -1,0 +1,409 @@
+package com.manivr.vision.input
+
+import android.opengl.Matrix
+import android.os.Handler
+import android.os.Looper
+import android.view.InputDevice
+import android.view.KeyEvent
+import android.view.MotionEvent
+import com.manivr.vision.apps.ShizukuAppRunner
+import com.manivr.vision.browser.SpatialBrowserPanel
+import com.manivr.vision.cinema.CinemaPlayerManager
+import com.manivr.vision.engine.EnvironmentMode
+import com.manivr.vision.engine.InputMode
+import com.manivr.vision.engine.OrientationTracker
+import com.manivr.vision.engine.SpatialPanel
+import com.manivr.vision.engine.SpatialRenderer
+import com.manivr.vision.engine.VrPrefs
+import com.manivr.vision.ui.SpatialDockPanel
+import kotlin.math.abs
+
+class HybridInputManager(
+    private val renderer: SpatialRenderer,
+    private val vrPrefs: VrPrefs,
+    private val orientationTracker: OrientationTracker,
+    private val cinemaManager: CinemaPlayerManager,
+    private val browserPanel: SpatialBrowserPanel,
+    private val dockPanel: SpatialDockPanel,
+    private val shizukuAppRunner: ShizukuAppRunner,
+    private val onShowToast: (String) -> Unit
+) {
+    private val mainHandler = Handler(Looper.getMainLooper())
+
+    var handTrackingController: HandTrackingController? = null
+    var voiceCommandController: VoiceCommandController? = null
+
+    @Volatile
+    var dwellEnabled: Boolean = false
+
+    @Volatile
+    var dwellDurationMs: Long = 1100L
+
+    private val rayOrigin = floatArrayOf(0f, 0f, 0f)
+    private val baseRayDir = floatArrayOf(0f, 0f, -1f)
+    private val tmpBaseDir4 = FloatArray(4)
+    private val offsetRayDir = FloatArray(4)
+    private val outPointerDir3 = FloatArray(3)
+    private val pointerRotMatrix = FloatArray(16)
+    private val hitUv = FloatArray(2)
+
+    // Dedicated scratch buffers for HandML-Thread (zero contention with Main thread)
+    private val handBaseRayDir = floatArrayOf(0f, 0f, -1f)
+    private val handTmpDir4 = FloatArray(4)
+    private val handOffsetDir4 = FloatArray(4)
+    private val handOutDir3 = FloatArray(3)
+    private val handRotMatrix = FloatArray(16)
+    private val handHitUv = FloatArray(2)
+
+    private var activePinchPanelId: String? = null
+    private var wasPinching: Boolean = false
+    private var volumeDownDownTimeMs: Long = 0L
+    private var volumeDownLongHandled: Boolean = false
+
+    // Dwell tracking
+    private var dwellPanelId: String? = null
+    private var dwellStartMs: Long = 0L
+    private var dwellTriggered: Boolean = false
+    private var mouseButtonsDown: Int = 0
+
+    private val dwellTicker = object : Runnable {
+        override fun run() {
+            updateDwell()
+            mainHandler.postDelayed(this, 50L)
+        }
+    }
+
+    fun start() {
+        mainHandler.removeCallbacks(dwellTicker)
+        mainHandler.post(dwellTicker)
+    }
+
+    fun stop() {
+        mainHandler.removeCallbacks(dwellTicker)
+    }
+
+    fun onHandPointerUpdate(yawOffsetDeg: Float, pitchOffsetDeg: Float, pinching: Boolean) {
+        renderer.cursorYawOffsetDeg = yawOffsetDeg.coerceIn(-35f, 35f)
+        renderer.cursorPitchOffsetDeg = pitchOffsetDeg.coerceIn(-25f, 25f)
+
+        val handDir = getHandPointerDir3()
+        val panel = renderer.raycastClosestPanel(rayOrigin, handDir, handHitUv)
+        if (pinching && !wasPinching) {
+            activePinchPanelId = panel?.id
+            if (panel != null) {
+                dispatchPanelTouch(panel, handHitUv[0], handHitUv[1], MotionEvent.ACTION_DOWN)
+            }
+        } else if (pinching && wasPinching) {
+            val target = activePinchPanelId?.let { renderer.getPanel(it) }
+            if (target != null && target.intersectRay(rayOrigin, handDir, handHitUv)) {
+                dispatchPanelTouch(target, handHitUv[0], handHitUv[1], MotionEvent.ACTION_MOVE)
+            }
+        } else if (!pinching && wasPinching) {
+            val target = activePinchPanelId?.let { renderer.getPanel(it) }
+            if (target != null) {
+                target.intersectRay(rayOrigin, handDir, handHitUv)
+                dispatchPanelTouch(target, handHitUv[0], handHitUv[1], MotionEvent.ACTION_UP)
+            }
+            activePinchPanelId = null
+        }
+        wasPinching = pinching
+    }
+
+    private fun getHandPointerDir3(): FloatArray {
+        orientationTracker.getForwardRay(handBaseRayDir)
+        val yawOff = renderer.cursorYawOffsetDeg
+        val pitchOff = renderer.cursorPitchOffsetDeg
+        if (abs(yawOff) < 0.05f && abs(pitchOff) < 0.05f) {
+            return handBaseRayDir
+        }
+        Matrix.setIdentityM(handRotMatrix, 0)
+        Matrix.rotateM(handRotMatrix, 0, -yawOff, 0f, 1f, 0f)
+        Matrix.rotateM(handRotMatrix, 0, pitchOff, 1f, 0f, 0f)
+        handTmpDir4[0] = handBaseRayDir[0]
+        handTmpDir4[1] = handBaseRayDir[1]
+        handTmpDir4[2] = handBaseRayDir[2]
+        handTmpDir4[3] = 0f
+        Matrix.multiplyMV(handOffsetDir4, 0, handRotMatrix, 0, handTmpDir4, 0)
+        handOutDir3[0] = handOffsetDir4[0]
+        handOutDir3[1] = handOffsetDir4[1]
+        handOutDir3[2] = handOffsetDir4[2]
+        return handOutDir3
+    }
+
+    fun onTwoHandScale(scaleDelta: Float) {
+        val nextScale = (renderer.config.screenScale + scaleDelta).coerceIn(0.60f, 1.50f)
+        val cfg = renderer.config.copy(screenScale = nextScale)
+        renderer.updateConfig(cfg)
+        vrPrefs.save(cfg)
+        cinemaManager.syncSubtitlePanelPlacement()
+    }
+
+    fun handleKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
+        if (event?.repeatCount ?: 0 > 0) {
+            if (keyCode == KeyEvent.KEYCODE_VOLUME_DOWN && !volumeDownLongHandled) {
+                if (System.currentTimeMillis() - volumeDownDownTimeMs >= 550L) {
+                    volumeDownLongHandled = true
+                    dockPanel.toggleDockVisibility()
+                    return true
+                }
+            }
+            return keyCode == KeyEvent.KEYCODE_VOLUME_UP || keyCode == KeyEvent.KEYCODE_VOLUME_DOWN
+        }
+
+        when (keyCode) {
+            KeyEvent.KEYCODE_VOLUME_UP -> {
+                handTrackingController?.wakeHands()
+                triggerPrimaryClick()
+                return true
+            }
+            KeyEvent.KEYCODE_VOLUME_DOWN -> {
+                handTrackingController?.wakeHands()
+                volumeDownDownTimeMs = System.currentTimeMillis()
+                volumeDownLongHandled = false
+                return true
+            }
+            KeyEvent.KEYCODE_BUTTON_A,
+            KeyEvent.KEYCODE_ENTER,
+            KeyEvent.KEYCODE_DPAD_CENTER -> {
+                handTrackingController?.wakeHands()
+                triggerPrimaryClick()
+                return true
+            }
+            KeyEvent.KEYCODE_BUTTON_B,
+            KeyEvent.KEYCODE_ESCAPE -> {
+                handleBackAction()
+                return true
+            }
+            KeyEvent.KEYCODE_BUTTON_L1,
+            KeyEvent.KEYCODE_DPAD_LEFT -> {
+                cinemaManager.seekByMs(-10_000L)
+                return true
+            }
+            KeyEvent.KEYCODE_BUTTON_R1,
+            KeyEvent.KEYCODE_DPAD_RIGHT -> {
+                cinemaManager.seekByMs(10_000L)
+                return true
+            }
+            KeyEvent.KEYCODE_BUTTON_START,
+            KeyEvent.KEYCODE_MENU -> {
+                dockPanel.toggleDockVisibility()
+                return true
+            }
+            KeyEvent.KEYCODE_BUTTON_SELECT -> {
+                renderer.recenterYaw()
+                renderer.cursorYawOffsetDeg = 0f
+                renderer.cursorPitchOffsetDeg = 0f
+                return true
+            }
+        }
+        return false
+    }
+
+    fun handleKeyUp(keyCode: Int): Boolean {
+        if (keyCode == KeyEvent.KEYCODE_VOLUME_DOWN) {
+            if (!volumeDownLongHandled) {
+                handleBackAction()
+            }
+            volumeDownLongHandled = false
+            return true
+        }
+        return false
+    }
+
+    fun handleGenericMotionEvent(event: MotionEvent): Boolean {
+        val isJoystick = (event.source and InputDevice.SOURCE_JOYSTICK) == InputDevice.SOURCE_JOYSTICK
+        val isMouse = (event.source and InputDevice.SOURCE_MOUSE) == InputDevice.SOURCE_MOUSE
+        if (!isJoystick && !isMouse) return false
+
+        if (isJoystick) {
+            val rx = event.getAxisValue(MotionEvent.AXIS_Z).let {
+                if (abs(it) > 0.15f) it else event.getAxisValue(MotionEvent.AXIS_X)
+            }
+            val ry = event.getAxisValue(MotionEvent.AXIS_RZ).let {
+                if (abs(it) > 0.15f) it else event.getAxisValue(MotionEvent.AXIS_Y)
+            }
+            if (abs(rx) > 0.15f || abs(ry) > 0.15f) {
+                renderer.cursorYawOffsetDeg = (renderer.cursorYawOffsetDeg + rx * 2.2f).coerceIn(-35f, 35f)
+                renderer.cursorPitchOffsetDeg = (renderer.cursorPitchOffsetDeg - ry * 2.2f).coerceIn(-25f, 25f)
+            }
+        }
+
+        if (isMouse) {
+            val vScroll = event.getAxisValue(MotionEvent.AXIS_VSCROLL)
+            if (abs(vScroll) > 0.01f) {
+                val panel = raycastActivePointer(hitUv)
+                if (panel != null) {
+                    dockPanel.findHostForPanel(panel.id)
+                        ?.dispatchScrollUV(hitUv[0], hitUv[1], vScroll)
+                }
+            }
+            val buttons = event.buttonState
+            val leftDown = (buttons and MotionEvent.BUTTON_PRIMARY) != 0
+            val wasLeftDown = (mouseButtonsDown and MotionEvent.BUTTON_PRIMARY) != 0
+            if (leftDown && !wasLeftDown) {
+                val panel = raycastActivePointer(hitUv)
+                if (panel != null) {
+                    dispatchPanelTouch(panel, hitUv[0], hitUv[1], MotionEvent.ACTION_DOWN)
+                }
+            } else if (!leftDown && wasLeftDown) {
+                val panel = raycastActivePointer(hitUv)
+                if (panel != null) {
+                    dispatchPanelTouch(panel, hitUv[0], hitUv[1], MotionEvent.ACTION_UP)
+                }
+            }
+            mouseButtonsDown = buttons
+        }
+        return true
+    }
+
+    fun handleVoiceCommand(action: VoiceCommandController.VoiceAction) {
+        when (action) {
+            VoiceCommandController.VoiceAction.PLAY -> {
+                if (!cinemaManager.isPlaying()) cinemaManager.togglePlayPause()
+            }
+            VoiceCommandController.VoiceAction.PAUSE -> {
+                if (cinemaManager.isPlaying()) cinemaManager.togglePlayPause()
+            }
+            VoiceCommandController.VoiceAction.FORWARD -> cinemaManager.seekByMs(10_000L)
+            VoiceCommandController.VoiceAction.BACK -> cinemaManager.seekByMs(-10_000L)
+            VoiceCommandController.VoiceAction.RECENTER -> {
+                renderer.recenterYaw()
+                renderer.cursorYawOffsetDeg = 0f
+                renderer.cursorPitchOffsetDeg = 0f
+            }
+            VoiceCommandController.VoiceAction.LYING_DOWN -> renderer.recenterLyingDown()
+            VoiceCommandController.VoiceAction.ENV_CINEMA -> {
+                renderer.setEnvironment(EnvironmentMode.CINEMA_HALL)
+                vrPrefs.save(renderer.config)
+            }
+            VoiceCommandController.VoiceAction.ENV_SPACE -> {
+                renderer.setEnvironment(EnvironmentMode.SPACE_NEBULA)
+                vrPrefs.save(renderer.config)
+            }
+            VoiceCommandController.VoiceAction.ENV_BLACK -> {
+                renderer.setEnvironment(EnvironmentMode.AMOLED_VOID)
+                vrPrefs.save(renderer.config)
+            }
+            VoiceCommandController.VoiceAction.ENV_PASSTHROUGH -> {
+                renderer.setEnvironment(EnvironmentMode.PASSTHROUGH)
+                vrPrefs.save(renderer.config)
+            }
+            VoiceCommandController.VoiceAction.DIM_PASSTHROUGH -> {
+                renderer.setPassthroughDimmer(renderer.config.passthroughDimmer - 0.2f)
+                vrPrefs.save(renderer.config)
+            }
+            VoiceCommandController.VoiceAction.BRIGHT_PASSTHROUGH -> {
+                renderer.setPassthroughDimmer(renderer.config.passthroughDimmer + 0.2f)
+                vrPrefs.save(renderer.config)
+            }
+            VoiceCommandController.VoiceAction.OPEN_BROWSER -> browserPanel.showFrontOrSide(true)
+            VoiceCommandController.VoiceAction.OPEN_FILES -> dockPanel.showCinemaControls()
+            VoiceCommandController.VoiceAction.HIDE_HANDS -> handTrackingController?.sleepHands()
+            VoiceCommandController.VoiceAction.SHOW_HANDS -> handTrackingController?.wakeHands()
+        }
+        onShowToast("Voice: ${action.name}")
+    }
+
+    private fun triggerPrimaryClick() {
+        val panel = raycastActivePointer(hitUv)
+        if (panel != null) {
+            dispatchPanelTap(panel, hitUv[0], hitUv[1])
+        } else {
+            cinemaManager.togglePlayPause()
+        }
+    }
+
+    private fun handleBackAction() {
+        if (shizukuAppRunner.appPanel.visible) {
+            shizukuAppRunner.sendBackKey()
+        } else if (dockPanel.calibrationPanel.visible) {
+            dockPanel.calibrationPanel.visible = false
+        } else if (dockPanel.cinemaControlsPanel.visible) {
+            dockPanel.cinemaControlsPanel.visible = false
+        } else if (browserPanel.panel.visible) {
+            browserPanel.hide()
+        } else {
+            renderer.recenterYaw()
+        }
+    }
+
+    private fun updateDwell() {
+        val mode = renderer.config.inputMode
+        val allowDwell = dwellEnabled || mode == InputMode.GAZE_VOLUME
+        if (!allowDwell || renderer.showHandRay) {
+            renderer.gazeDwellProgress = 0f
+            dwellPanelId = null
+            return
+        }
+
+        val hit = raycastActivePointer(hitUv)
+        if (hit == null) {
+            renderer.gazeDwellProgress = 0f
+            dwellPanelId = null
+            dwellTriggered = false
+            return
+        }
+
+        val now = System.currentTimeMillis()
+        if (hit.id != dwellPanelId) {
+            dwellPanelId = hit.id
+            dwellStartMs = now
+            dwellTriggered = false
+            renderer.gazeDwellProgress = 0f
+            return
+        }
+
+        if (!dwellTriggered) {
+            val elapsed = now - dwellStartMs
+            val progress = (elapsed.toFloat() / dwellDurationMs).coerceIn(0f, 1f)
+            renderer.gazeDwellProgress = progress
+            if (progress >= 1f) {
+                dwellTriggered = true
+                renderer.gazeDwellProgress = 0f
+                dispatchPanelTap(hit, hitUv[0], hitUv[1])
+            }
+        }
+    }
+
+    private fun dispatchPanelTap(panel: SpatialPanel, u: Float, v: Float) {
+        if (panel.id == ShizukuAppRunner.PANEL_ID) {
+            shizukuAppRunner.handlePanelTouchUV(u, v, MotionEvent.ACTION_DOWN)
+            shizukuAppRunner.handlePanelTouchUV(u, v, MotionEvent.ACTION_UP)
+        } else {
+            dockPanel.findHostForPanel(panel.id)?.dispatchTapUV(u, v)
+        }
+    }
+
+    private fun dispatchPanelTouch(panel: SpatialPanel, u: Float, v: Float, action: Int) {
+        if (panel.id == ShizukuAppRunner.PANEL_ID) {
+            shizukuAppRunner.handlePanelTouchUV(u, v, action)
+        } else {
+            dockPanel.findHostForPanel(panel.id)?.dispatchTouchUV(u, v, action)
+        }
+    }
+
+    private fun raycastActivePointer(outUv: FloatArray): SpatialPanel? {
+        return renderer.raycastClosestPanel(rayOrigin, getPointerDir3(), outUv)
+    }
+
+    private fun getPointerDir3(): FloatArray {
+        orientationTracker.getForwardRay(baseRayDir)
+        val yawOff = renderer.cursorYawOffsetDeg
+        val pitchOff = renderer.cursorPitchOffsetDeg
+        if (abs(yawOff) < 0.05f && abs(pitchOff) < 0.05f) {
+            return baseRayDir
+        }
+        Matrix.setIdentityM(pointerRotMatrix, 0)
+        Matrix.rotateM(pointerRotMatrix, 0, -yawOff, 0f, 1f, 0f)
+        Matrix.rotateM(pointerRotMatrix, 0, pitchOff, 1f, 0f, 0f)
+        tmpBaseDir4[0] = baseRayDir[0]
+        tmpBaseDir4[1] = baseRayDir[1]
+        tmpBaseDir4[2] = baseRayDir[2]
+        tmpBaseDir4[3] = 0f
+        Matrix.multiplyMV(offsetRayDir, 0, pointerRotMatrix, 0, tmpBaseDir4, 0)
+        outPointerDir3[0] = offsetRayDir[0]
+        outPointerDir3[1] = offsetRayDir[1]
+        outPointerDir3[2] = offsetRayDir[2]
+        return outPointerDir3
+    }
+}
