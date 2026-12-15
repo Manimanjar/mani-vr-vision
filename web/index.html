@@ -110,35 +110,20 @@
     <button id="g-stop" class="hud-btn primary" data-xr-click>Stop</button>
   </div>
 
-  <!-- Palm-Anchored Concentric 22-Tile Radial App Ring -->
-  <div id="radial-ring" class="hidden">
-    <!-- Inner Ring (8) -->
-    <button class="radial-item inner" data-action="cinema" style="--a: -90deg;">Cinema</button>
-    <button class="radial-item inner" data-action="youtube" style="--a: -45deg;">YouTube</button>
-    <button class="radial-item inner" data-action="browser" style="--a: 0deg;">Browser</button>
-    <button class="radial-item inner" data-action="spotify" style="--a: 45deg;">Spotify</button>
-    <button class="radial-item inner" data-action="markets" style="--a: 90deg;">Markets</button>
-    <button class="radial-item inner" data-action="keyboard" style="--a: 135deg;">Keyboard</button>
-    <button class="radial-item inner" data-action="notes" style="--a: 180deg;">Notes</button>
-    <button class="radial-item inner" data-action="menu" style="--a: 225deg;">Settings</button>
-
-    <!-- Outer Ring (14) -->
-    <button class="radial-item outer" data-action="utility" style="--a: -90deg;">Calc/Timer</button>
-    <button class="radial-item outer" data-action="photos" style="--a: -64deg;">Photos</button>
-    <button class="radial-item outer" data-action="draw" style="--a: -38deg;">Air Draw</button>
-    <button class="radial-item outer" data-action="objects" style="--a: -12deg;">3D Objects</button>
-    <button class="radial-item outer" data-action="game" style="--a: 14deg;">Pop Game</button>
-    <button class="radial-item outer" data-action="worlds" style="--a: 40deg;">Worlds</button>
-    <button class="radial-item outer" data-action="weather" style="--a: 66deg;">Weather</button>
-    <button class="radial-item outer" data-action="clock" style="--a: 92deg;">Clock</button>
-    <button class="radial-item outer" data-action="theater" style="--a: 118deg;">Theater</button>
-    <button class="radial-item outer" data-action="peek" style="--a: 144deg;">5s Peek</button>
-    <button class="radial-item outer" data-action="snapshot" style="--a: 170deg;">Snapshot</button>
-    <button class="radial-item outer" data-action="record" style="--a: 196deg;">Record</button>
-    <button class="radial-item outer" data-action="guide" style="--a: 222deg;">Guide</button>
-    <button class="radial-item outer danger" data-action="close" style="--a: 248deg;">Close</button>
-
-    <div class="radial-core">XR</div>
+  <!-- Claw-Triggered Precision 2-Page Radial Menu -->
+  <div id="radial-ring" class="hidden" data-page="1">
+    <div class="radial-backdrop"></div>
+    <svg class="radial-arc-svg" viewBox="0 0 320 320" aria-hidden="true">
+      <circle class="radial-track" cx="160" cy="160" r="132"></circle>
+      <path id="radial-sector" class="radial-sector hidden" d=""></path>
+    </svg>
+    <div class="radial-quick-pills">
+      <button id="ring-back-pill" class="radial-pill hidden" data-action="page1" data-xr-click>◂ Back</button>
+      <button class="radial-pill" data-action="theater" data-xr-click>Theater</button>
+      <button class="radial-pill" data-action="peek" data-xr-click>5s Peek</button>
+    </div>
+    <div id="radial-orbs"></div>
+    <button class="radial-center-close" data-action="close" data-xr-click aria-label="Close Menu">✕</button>
   </div>
 
   <!-- Compact Floating Cinema Transport Bar -->

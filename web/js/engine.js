@@ -33,7 +33,7 @@ export class XREngine {
 
     this.width = window.innerWidth;
     this.height = window.innerHeight;
-    this.dpr = Math.min(window.devicePixelRatio || 1, 1.5);
+    this.dpr = Math.min(window.devicePixelRatio || 1, 1.25);
 
     this.renderer = new THREE.WebGLRenderer({
       canvas: glCanvas,
@@ -116,6 +116,7 @@ export class XREngine {
     this.peekEndMs = 0;
     this.effectivePassthrough = cfg.passthroughAlpha;
     this.camActive = false;
+    this._lastCamOpacity = '';
     this.wakeLock = null;
 
     // Ambilight sampling state (2fps)
@@ -167,9 +168,15 @@ export class XREngine {
     window.addEventListener('deviceorientation', this._onDeviceOrientation, true);
 
     // Touch / Mouse fallback drag look when gyro not active or for fine adjustment
-    const canvas = this.glCanvas;
-    canvas.addEventListener('pointerdown', (e) => {
-      if (e.target !== canvas) return;
+    // (#gl-canvas has pointer-events: none so panels/HUD sit cleanly above it)
+    const isUiTarget = (el) =>
+      el &&
+      el.closest &&
+      el.closest(
+        'button, a, input, select, textarea, .xr-panel, #menu-panel, #radial-ring, #hud-bottom, #hud-top-right, #cinema-bar, #draw-bar, #objects-bar, #game-bar, #start-overlay, .modal-backdrop, #flat-panel-stage'
+      );
+    window.addEventListener('pointerdown', (e) => {
+      if (isUiTarget(e.target)) return;
       this.draggingLook = true;
       this.lastTouchX = e.clientX;
       this.lastTouchY = e.clientY;
@@ -200,24 +207,36 @@ export class XREngine {
     return true;
   }
 
+  _syncCamTexture() {
+    if (cfg.sbsMode && this.camActive) {
+      if (!this.camTexture) {
+        this.camTexture = new THREE.VideoTexture(this.camVideo);
+        this.camTexture.colorSpace = THREE.SRGBColorSpace;
+        this.camTexture.minFilter = THREE.LinearFilter;
+        this.camTexture.magFilter = THREE.LinearFilter;
+        this.camBgMat.uniforms.uTex.value = this.camTexture;
+      }
+    } else if (this.camTexture) {
+      this.camBgMat.uniforms.uTex.value = null;
+      this.camTexture.dispose();
+      this.camTexture = null;
+    }
+  }
+
   async startCamera() {
     if (!navigator.mediaDevices?.getUserMedia) return false;
     try {
       const stream = await navigator.mediaDevices.getUserMedia({
         video: {
           facingMode: { ideal: 'environment' },
-          width: { ideal: 1280 },
-          height: { ideal: 720 }
+          width: { ideal: 640 },
+          height: { ideal: 480 },
+          frameRate: { ideal: 30 }
         },
         audio: false
       });
       this.camVideo.srcObject = stream;
       await this.camVideo.play();
-      this.camTexture = new THREE.VideoTexture(this.camVideo);
-      this.camTexture.colorSpace = THREE.SRGBColorSpace;
-      this.camTexture.minFilter = THREE.LinearFilter;
-      this.camTexture.magFilter = THREE.LinearFilter;
-      this.camBgMat.uniforms.uTex.value = this.camTexture;
       this.camActive = true;
       this.syncConfig();
       return true;
@@ -230,7 +249,7 @@ export class XREngine {
   resize() {
     this.width = window.innerWidth;
     this.height = window.innerHeight;
-    this.dpr = Math.min(window.devicePixelRatio || 1, 1.5);
+    this.dpr = Math.min(window.devicePixelRatio || 1, 1.25);
     this.renderer.setPixelRatio(this.dpr);
     this.renderer.setSize(this.width, this.height, false);
     this.cssRenderer.setSize(this.width, this.height);
@@ -246,6 +265,7 @@ export class XREngine {
 
     // CSS3D only active in Mono AR mode
     this.css3dStage.style.display = cfg.sbsMode ? 'none' : 'block';
+    this._syncCamTexture();
 
     // Select active world node
     for (const [id, node] of Object.entries(this.worldNodes)) {
@@ -772,11 +792,18 @@ export class XREngine {
     this.effectivePassthrough += (targetPass - this.effectivePassthrough) * 0.18;
     const passVal = this.camActive ? this.effectivePassthrough : 0.0;
     this.worldUniforms.uPassFade.value = 1.0 - passVal * 0.45;
-    this.camVideo.style.opacity = cfg.sbsMode ? '0' : passVal.toFixed(3);
+    const camOp = cfg.sbsMode ? '0' : passVal.toFixed(2);
+    if (camOp !== this._lastCamOpacity) {
+      this._lastCamOpacity = camOp;
+      this.camVideo.style.opacity = camOp;
+    }
 
-    // 2. Sample Ambilight at 2fps
-    this._sampleAmbilight(nowMs);
-    _colAmbilight.lerp(_colTarget, 0.08);
+    // 2. Sample Ambilight ONLY when Cinema video is actively playing AND world is cinema or ocean
+    const vid = this.cinemaVideoEl;
+    if ((cfg.world === 'cinema' || cfg.world === 'ocean') && vid && vid.readyState >= 2 && !vid.paused && !vid.ended) {
+      this._sampleAmbilight(nowMs);
+      _colAmbilight.lerp(_colTarget, 0.08);
+    }
 
     // 3. Low-Latency 3DoF Gyro + Lying-Down / Manual Look
     _eManual.set(this.manualPitch, this.manualYaw, 0, 'YXZ');
@@ -848,9 +875,9 @@ export class XREngine {
   }
 
   _renderStereoCameraBg(eyeW, eyeH, passVal) {
-    if (!this.camActive || passVal <= 0.01) return;
-    const vw = this.camVideo.videoWidth || 1280;
-    const vh = this.camVideo.videoHeight || 720;
+    if (!this.camActive || !this.camTexture || passVal <= 0.01) return;
+    const vw = this.camVideo.videoWidth || 640;
+    const vh = this.camVideo.videoHeight || 480;
     this.camBgMat.uniforms.uAlpha.value = passVal;
     this.camBgMat.uniforms.uTexAspect.value = vw / Math.max(1, vh);
     this.camBgMat.uniforms.uViewAspect.value = eyeW / Math.max(1, eyeH);

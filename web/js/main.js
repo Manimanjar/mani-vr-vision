@@ -176,6 +176,115 @@ function handleCommand(cmd) {
   showToast(`Voice: ${cmd}`);
 }
 
+const RADIAL_PAGES = {
+  1: [
+    { action: 'cinema', label: 'Cinema', icon: '▶' },
+    { action: 'youtube', label: 'YouTube', icon: '▷' },
+    { action: 'browser', label: 'Browser', icon: '⊕' },
+    { action: 'worlds', label: 'Worlds', icon: '✦' },
+    { action: 'draw', label: 'Air Draw', icon: '✎' },
+    { action: 'objects', label: '3D Objects', icon: '❖' },
+    { action: 'menu', label: 'Settings', icon: '⚙' },
+    { action: 'page2', label: 'More ▸', icon: '•••' }
+  ],
+  2: [
+    { action: 'keyboard', label: 'Keyboard', icon: '⌨' },
+    { action: 'weather', label: 'Weather', icon: '☁' },
+    { action: 'clock', label: 'Clock', icon: '◷' },
+    { action: 'photos', label: 'Photos', icon: '▣' },
+    { action: 'notes', label: 'Sticky Notes', icon: '▤' },
+    { action: 'utility', label: 'Calc/Timer', icon: '±' },
+    { action: 'game', label: 'Pop Game', icon: '◎' },
+    { action: 'snapshot', label: 'Snapshot', icon: '◉' }
+  ]
+};
+
+let ringLastHoverMs = 0;
+
+function updateRadialSector(orbEl) {
+  const sector = $('radial-sector');
+  if (!sector) return;
+  const angStr = orbEl?.dataset?.angle;
+  if (angStr === undefined) {
+    sector.classList.add('hidden');
+    return;
+  }
+  const rad = (parseFloat(angStr) * Math.PI) / 180;
+  const half = (20 * Math.PI) / 180;
+  const rIn = 34;
+  const rOut = 132;
+  const a1 = rad - half;
+  const a2 = rad + half;
+  const x1 = 160 + Math.cos(a1) * rIn;
+  const y1 = 160 + Math.sin(a1) * rIn;
+  const x2 = 160 + Math.cos(a1) * rOut;
+  const y2 = 160 + Math.sin(a1) * rOut;
+  const x3 = 160 + Math.cos(a2) * rOut;
+  const y3 = 160 + Math.sin(a2) * rOut;
+  const x4 = 160 + Math.cos(a2) * rIn;
+  const y4 = 160 + Math.sin(a2) * rIn;
+  sector.setAttribute(
+    'd',
+    `M ${x1.toFixed(1)} ${y1.toFixed(1)} L ${x2.toFixed(1)} ${y2.toFixed(1)} A ${rOut} ${rOut} 0 0 1 ${x3.toFixed(1)} ${y3.toFixed(1)} L ${x4.toFixed(1)} ${y4.toFixed(1)} A ${rIn} ${rIn} 0 0 0 ${x1.toFixed(1)} ${y1.toFixed(1)} Z`
+  );
+  sector.classList.remove('hidden');
+}
+
+function handleRadialAction(act) {
+  ringLastHoverMs = performance.now();
+  if (act === 'page2') {
+    renderRadialPage(2);
+    return;
+  }
+  if (act === 'page1') {
+    renderRadialPage(1);
+    return;
+  }
+  $('radial-ring').classList.add('hidden');
+  updateRadialSector(null);
+  if (act === 'close') return;
+  if (act === 'cinema') {
+    if (cinema.hasMedia) cinema.togglePlayPause();
+    else $('file-video').click();
+  } else if (act === 'notes') panels.spawnStickyNote();
+  else if (act === 'draw') sandbox.setDrawMode(true);
+  else if (act === 'objects') $('objects-bar').classList.toggle('hidden');
+  else if (act === 'game') sandbox.startBalloonGame();
+  else if (act === 'worlds') openSettingsTab('display');
+  else if (act === 'theater') actions.toggleTheater();
+  else if (act === 'peek') actions.quickPeek();
+  else if (act === 'snapshot') voice.requestSnapshot(panels);
+  else if (act === 'record') voice.toggleRecording();
+  else if (act === 'menu') $('menu-panel').classList.remove('hidden');
+  else panels.openPanel(act);
+}
+
+function renderRadialPage(page) {
+  const ring = $('radial-ring');
+  const orbs = $('radial-orbs');
+  ring.dataset.page = String(page);
+  $('ring-back-pill').classList.toggle('hidden', page === 1);
+  orbs.innerHTML = '';
+  const items = RADIAL_PAGES[page] || RADIAL_PAGES[1];
+  items.forEach((item, idx) => {
+    const angle = -90 + idx * 45;
+    const btn = document.createElement('button');
+    btn.className = 'radial-orb';
+    btn.dataset.action = item.action;
+    btn.dataset.angle = String(angle);
+    btn.style.setProperty('--a', `${angle}deg`);
+    btn.setAttribute('data-xr-click', '');
+    btn.innerHTML = `<span class="orb-icon">${item.icon}</span><span class="orb-label">${item.label}</span>`;
+    btn.onclick = () => handleRadialAction(item.action);
+    btn.addEventListener('pointerenter', () => {
+      ringLastHoverMs = performance.now();
+      updateRadialSector(btn);
+    });
+    orbs.appendChild(btn);
+  });
+  updateRadialSector(null);
+}
+
 const actions = {
   recenter: () => {
     engine.recenterYaw();
@@ -213,44 +322,50 @@ const actions = {
   toggleVoice: () => voice.toggleVoice(null),
   openRadialMenu: (x, y) => {
     const ring = $('radial-ring');
-    const padX = Math.max(165, Math.min(window.innerWidth - 165, x));
-    const padY = Math.max(165, Math.min(window.innerHeight - 165, y));
+    const padX = Math.min(Math.max(175, x), Math.max(175, window.innerWidth - 175));
+    const padY = Math.min(Math.max(210, y), Math.max(210, window.innerHeight - 185));
     ring.style.left = `${padX}px`;
     ring.style.top = `${padY}px`;
+    renderRadialPage(1);
     ring.classList.remove('hidden');
+    ringLastHoverMs = performance.now();
   },
-  updateRadialMenu: (x, y) => {
-    const ring = $('radial-ring');
-    if (ring.classList.contains('hidden')) return;
-    const padX = Math.max(165, Math.min(window.innerWidth - 165, x));
-    const padY = Math.max(165, Math.min(window.innerHeight - 165, y));
-    ring.style.left = `${padX}px`;
-    ring.style.top = `${padY}px`;
+  onRadialHover: (orbEl, inRing) => {
+    updateRadialSector(orbEl);
+    if (inRing) ringLastHoverMs = performance.now();
   },
   closeMenus: () => {
     $('radial-ring').classList.add('hidden');
+    updateRadialSector(null);
     $('menu-panel').classList.add('hidden');
   },
   onSleepChange: (sleeping) => {
     $('btn-wake-hands').classList.toggle('hidden', !sleeping);
   },
+  panelAt: (x, y) => panels.panelAt(x, y),
+  onPanelFocus: (id) => {
+    panels.focusedPanelId = id;
+  },
   onDoublePinch: (panelEl) => panels.onDoublePinch(panelEl),
   onPanelGrabStart: (id, x, y) => panels.onPanelGrabStart(id, x, y),
   onPanelGrabMove: (id, x, y) => panels.onPanelGrabMove(id, x, y),
   onPanelGrabEnd: (id) => panels.onPanelGrabEnd(id),
+  onPanelResizeStart: (id, x, y) => panels.onPanelResizeStart(id, x, y),
+  onPanelResizeMove: (id, x, y) => panels.onPanelResizeMove(id, x, y),
+  onPanelResizeEnd: (id) => panels.onPanelResizeEnd(id),
   onFingertipMove: (nx, ny) => sandbox.onFingertipMove(nx, ny),
   onWorldPinchStart: (nx, ny, palmSize, cx, cy) => sandbox.onPinchStart(nx, ny, palmSize, cx, cy),
   onWorldPinchMove: (nx, ny, palmSize, cx, cy) => sandbox.onPinchMove(nx, ny, palmSize, cx, cy),
   onWorldPinchEnd: () => sandbox.onPinchEnd(),
-  onTwoHandScaleStart: () => {
+  onTwoHandScaleStart: (x0, y0, x1, y1) => {
     sandbox.onTwoHandScaleStart();
-    panels.onTwoHandScaleStart();
+    return panels.onTwoHandScaleStart(x0, y0, x1, y1);
   },
   onTwoHandScale: (factor) => {
-    if (sandbox.activeObj && !panels.focusedPanelId) return sandbox.onTwoHandScale(factor);
-    if (panels.onTwoHandScale(factor)) return true;
+    if (panels._twoHandTargetId) return panels.onTwoHandScale(factor);
     return sandbox.onTwoHandScale(factor);
-  }
+  },
+  onTwoHandScaleEnd: () => panels.onTwoHandScaleEnd()
 };
 
 // 6. Hands Controller
@@ -272,6 +387,11 @@ engine.onFrameCallback = (nowMs) => {
   sandbox.update(nowMs);
   panels.update(nowMs);
   hands.update(nowMs);
+  const ring = $('radial-ring');
+  if (!ring.classList.contains('hidden') && nowMs - ringLastHoverMs > 6000) {
+    ring.classList.add('hidden');
+    updateRadialSector(null);
+  }
 };
 engine.onAfterRender = () => {
   voice.captureIfPending();
@@ -412,18 +532,28 @@ subscribe((_cfg, changed) => {
   syncUiFromCfg();
 });
 
-// Tap on 3D canvas: wake sleeping hands or toggle Play/Pause on cinema screen
+// Tap on empty 3D viewport: wake sleeping hands or toggle Play/Pause on cinema screen
 const _tapRay = new THREE.Raycaster();
 const _tapNdc = new THREE.Vector2();
 let downX = 0;
 let downY = 0;
-$('gl-canvas').addEventListener('pointerdown', (e) => {
+const isViewportBackground = (el) =>
+  !el?.closest?.(
+    'button, a, input, select, textarea, .xr-panel, #menu-panel, #radial-ring, #hud-bottom, #hud-top-right, #cinema-bar, #draw-bar, #objects-bar, #game-bar, #start-overlay, .modal-backdrop, #flat-panel-stage'
+  );
+window.addEventListener('pointerdown', (e) => {
+  hands.wakeHands();
+  if (!isViewportBackground(e.target)) {
+    downX = -9999;
+    return;
+  }
   downX = e.clientX;
   downY = e.clientY;
-  hands.wakeHands();
 });
-$('gl-canvas').addEventListener('pointerup', (e) => {
+window.addEventListener('pointerup', (e) => {
+  if (downX === -9999) return;
   if (Math.hypot(e.clientX - downX, e.clientY - downY) > 10) return;
+  if (!isViewportBackground(e.target)) return;
   _tapNdc.x = (e.clientX / Math.max(1, window.innerWidth)) * 2 - 1;
   _tapNdc.y = -(e.clientY / Math.max(1, window.innerHeight)) * 2 + 1;
   _tapRay.setFromCamera(_tapNdc, engine.camera);
@@ -458,27 +588,16 @@ $('m-toggle-theater').onclick = actions.toggleTheater;
 $('btn-wake-hands').onclick = () => hands.wakeHands();
 $('btn-voice').onclick = actions.toggleVoice;
 
-// 22-Tile Radial Ring Actions
-document.querySelectorAll('#radial-ring .radial-item').forEach((btn) => {
-  btn.onclick = () => {
-    const act = btn.dataset.action;
-    $('radial-ring').classList.add('hidden');
-    if (act === 'cinema') {
-      if (cinema.hasMedia) cinema.togglePlayPause();
-      else $('file-video').click();
-    } else if (act === 'notes') panels.spawnStickyNote();
-    else if (act === 'draw') sandbox.setDrawMode(true);
-    else if (act === 'objects') $('objects-bar').classList.toggle('hidden');
-    else if (act === 'game') sandbox.startBalloonGame();
-    else if (act === 'worlds') openSettingsTab('display');
-    else if (act === 'theater') actions.toggleTheater();
-    else if (act === 'peek') actions.quickPeek();
-    else if (act === 'snapshot') voice.requestSnapshot(panels);
-    else if (act === 'record') voice.toggleRecording();
-    else if (act === 'menu') $('menu-panel').classList.remove('hidden');
-    else if (act === 'close') $('radial-ring').classList.add('hidden');
-    else panels.openPanel(act);
-  };
+// Precision 2-Page Radial Ring Static Controls (Center Close & Quick Pills)
+document.querySelectorAll('#radial-ring .radial-pill, #radial-ring .radial-center-close').forEach((btn) => {
+  btn.onclick = () => handleRadialAction(btn.dataset.action);
+  btn.addEventListener('pointerenter', () => {
+    ringLastHoverMs = performance.now();
+    updateRadialSector(null);
+  });
+});
+$('radial-ring').addEventListener('pointermove', () => {
+  ringLastHoverMs = performance.now();
 });
 
 // Settings Tabs

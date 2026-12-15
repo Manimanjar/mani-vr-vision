@@ -77,6 +77,9 @@ export class PanelsManager {
     this.activeInput = null;
     this.focusedPanelId = null;
     this.grabDrag = null;
+    this.resizeDrag = null;
+    this._twoHandTargetId = null;
+    this._sizeBadgeTimer = 0;
 
     // Flat Touch Overlay Container
     this.flatStage = document.getElementById('flat-panel-stage');
@@ -161,8 +164,8 @@ export class PanelsManager {
     hdr.innerHTML = `
       <span class="xr-panel-title">${title}</span>
       <div class="xr-panel-actions">
-        <button class="mini-btn" data-act="smaller" title="Smaller" data-xr-click>−</button>
-        <button class="mini-btn" data-act="bigger" title="Bigger" data-xr-click>+</button>
+        <button class="mini-btn pSmall" data-act="smaller" title="Smaller" data-xr-click>−</button>
+        <button class="mini-btn pBig" data-act="bigger" title="Bigger" data-xr-click>+</button>
         <button class="mini-btn ${layout.pinned ? 'active' : ''}" data-act="pin" title="Pin/Lock" data-xr-click>Pin</button>
         <button class="mini-btn ${layout.lazyFollow ? 'active' : ''}" data-act="follow" title="Lazy Follow" data-xr-click>Follow</button>
         <button class="mini-btn" data-act="focus" title="Focus / Double-Tap" data-xr-click>Focus</button>
@@ -185,7 +188,16 @@ export class PanelsManager {
       </div>
     `;
 
-    root.append(hdr, content, footer);
+    const resizeHandle = document.createElement('div');
+    resizeHandle.className = 'resize-handle';
+    resizeHandle.title = 'Drag to Resize';
+    resizeHandle.textContent = '⤡';
+
+    const sizeBadge = document.createElement('span');
+    sizeBadge.className = 'panel-size-badge hidden';
+    sizeBadge.textContent = `${layout.scale.toFixed(2)}x`;
+
+    root.append(hdr, content, footer, resizeHandle, sizeBadge);
 
     const cssObj = new CSS3DObject(root);
     cssObj.visible = false;
@@ -243,7 +255,7 @@ export class PanelsManager {
       lastTap = now;
     });
 
-    // Bottom grab handle pointer drag + wheel depth
+    // Bottom grab handle & bottom-right resize handle pointer drag + wheel depth
     const grab = footer.querySelector('.panel-grab');
     grab.addEventListener('pointerdown', (e) => {
       e.stopPropagation();
@@ -251,6 +263,18 @@ export class PanelsManager {
       const onMove = (ev) => this.onPanelGrabMove(id, ev.clientX, ev.clientY);
       const onUp = () => {
         this.onPanelGrabEnd(id);
+        window.removeEventListener('pointermove', onMove);
+        window.removeEventListener('pointerup', onUp);
+      };
+      window.addEventListener('pointermove', onMove);
+      window.addEventListener('pointerup', onUp);
+    });
+    resizeHandle.addEventListener('pointerdown', (e) => {
+      e.stopPropagation();
+      this.onPanelResizeStart(id, e.clientX, e.clientY);
+      const onMove = (ev) => this.onPanelResizeMove(id, ev.clientX, ev.clientY);
+      const onUp = () => {
+        this.onPanelResizeEnd(id);
         window.removeEventListener('pointermove', onMove);
         window.removeEventListener('pointerup', onUp);
       };
@@ -267,9 +291,21 @@ export class PanelsManager {
     return rec;
   }
 
+  _showSizeBadge(rec, persistent = false) {
+    const badge = rec.root.querySelector('.panel-size-badge');
+    if (!badge) return;
+    badge.textContent = `${rec.layout.scale.toFixed(2)}x`;
+    badge.classList.remove('hidden');
+    clearTimeout(this._sizeBadgeTimer);
+    if (!persistent) {
+      this._sizeBadgeTimer = setTimeout(() => badge.classList.add('hidden'), 900);
+    }
+  }
+
   _adjustScale(rec, delta) {
     rec.layout.scale = Math.max(0.55, Math.min(2.0, +(rec.layout.scale + delta).toFixed(2)));
     this._applyTransform(rec);
+    this._showSizeBadge(rec, false);
     this._persistPanelLayout(rec.id);
   }
 
@@ -280,33 +316,99 @@ export class PanelsManager {
     this._persistPanelLayout(rec.id);
   }
 
+  _screenToRayAngles(clientX, clientY) {
+    _ndc.x = (clientX / Math.max(1, window.innerWidth)) * 2 - 1;
+    _ndc.y = -(clientY / Math.max(1, window.innerHeight)) * 2 + 1;
+    _ray.setFromCamera(_ndc, this.engine.camera);
+    const d = _ray.ray.direction;
+    const rayYaw = Math.atan2(d.x, -d.z);
+    return {
+      yawOff: this.engine.homeYaw - rayYaw,
+      pitch: Math.asin(Math.max(-0.95, Math.min(0.95, d.y)))
+    };
+  }
+
   onPanelGrabStart(id, clientX, clientY) {
     const rec = this.panels.get(id);
     if (!rec || rec.layout.pinned || rec.flatOn) return;
     this.focusedPanelId = id;
+    const rayAng = this._screenToRayAngles(clientX, clientY);
     this.grabDrag = {
       id,
-      startX: clientX,
-      startY: clientY,
+      startRayYaw: rayAng.yawOff,
+      startRayPitch: rayAng.pitch,
       startYaw: rec.layout.yawOff,
       startPitch: rec.layout.pitch
     };
+    rec.root.classList.add('xr-panel-moving');
+    const grabEl = rec.root.querySelector('.panel-grab');
+    if (grabEl) grabEl.textContent = 'Moving';
   }
 
   onPanelGrabMove(id, clientX, clientY) {
     if (!this.grabDrag || this.grabDrag.id !== id) return;
     const rec = this.panels.get(id);
     if (!rec) return;
-    const dx = clientX - this.grabDrag.startX;
-    const dy = clientY - this.grabDrag.startY;
-    rec.layout.yawOff = this.grabDrag.startYaw - dx * 0.0028;
-    rec.layout.pitch = Math.max(-0.95, Math.min(0.95, this.grabDrag.startPitch - dy * 0.0024));
+    const cur = this._screenToRayAngles(clientX, clientY);
+    let dYaw = cur.yawOff - this.grabDrag.startRayYaw;
+    while (dYaw > Math.PI) dYaw -= Math.PI * 2;
+    while (dYaw < -Math.PI) dYaw += Math.PI * 2;
+    rec.layout.yawOff = this.grabDrag.startYaw + dYaw;
+    rec.layout.pitch = Math.max(-0.95, Math.min(0.95, this.grabDrag.startPitch + (cur.pitch - this.grabDrag.startRayPitch)));
     this._applyTransform(rec);
   }
 
   onPanelGrabEnd(id) {
     if (this.grabDrag && this.grabDrag.id === id) {
+      const rec = this.panels.get(id);
+      if (rec) {
+        rec.root.classList.remove('xr-panel-moving');
+        const grabEl = rec.root.querySelector('.panel-grab');
+        if (grabEl) grabEl.textContent = '::: Drag / Depth :::';
+      }
       this.grabDrag = null;
+      this._persistPanelLayout(id);
+    }
+  }
+
+  onPanelResizeStart(id, clientX, clientY) {
+    const rec = this.panels.get(id);
+    if (!rec || rec.layout.pinned || rec.flatOn) return;
+    this.focusedPanelId = id;
+    const rect = rec.root.getBoundingClientRect();
+    const cx = rect.left + rect.width * 0.5;
+    const cy = rect.top + rect.height * 0.5;
+    const baseR = Math.max(55, Math.hypot(clientX - cx, clientY - cy));
+    this.resizeDrag = {
+      id,
+      cx,
+      cy,
+      baseR,
+      startScale: rec.layout.scale
+    };
+    rec.root.classList.add('xr-panel-resizing');
+    this._showSizeBadge(rec, true);
+  }
+
+  onPanelResizeMove(id, clientX, clientY) {
+    if (!this.resizeDrag || this.resizeDrag.id !== id) return;
+    const rec = this.panels.get(id);
+    if (!rec) return;
+    const r = Math.hypot(clientX - this.resizeDrag.cx, clientY - this.resizeDrag.cy);
+    const ratio = r / this.resizeDrag.baseR;
+    rec.layout.scale = Math.max(0.55, Math.min(2.0, +(this.resizeDrag.startScale * ratio).toFixed(2)));
+    this._applyTransform(rec);
+    this._showSizeBadge(rec, true);
+  }
+
+  onPanelResizeEnd(id) {
+    if (this.resizeDrag && this.resizeDrag.id === id) {
+      const rec = this.panels.get(id);
+      if (rec) {
+        rec.root.classList.remove('xr-panel-resizing');
+        this._showSizeBadge(rec, false);
+      }
+      this.resizeDrag = null;
       this._persistPanelLayout(id);
     }
   }
@@ -465,10 +567,68 @@ export class PanelsManager {
     return this.panels.get(id)?.anchorGroup || null;
   }
 
+  panelAt(clientX, clientY) {
+    const els = document.elementsFromPoint(clientX, clientY);
+    for (let i = 0; i < els.length; i++) {
+      const el = els[i];
+      if (!el) continue;
+      const panelEl = el.closest?.('.xr-panel');
+      if (!panelEl) continue;
+      const id = panelEl.dataset.panelId;
+      const rec = this.panels.get(id);
+      if (!rec || !rec.open) continue;
+      const actBtn = el.closest('[data-act], button, a, input, select, textarea');
+      if (actBtn && panelEl.contains(actBtn)) {
+        return { id, rec, part: 'button', el: actBtn };
+      }
+      const resEl = el.closest('.resize-handle');
+      if (resEl && panelEl.contains(resEl)) {
+        return { id, rec, part: 'resize', el: resEl };
+      }
+      const grabEl = el.closest('.panel-grab');
+      if (grabEl && panelEl.contains(grabEl)) {
+        return { id, rec, part: 'grab', el: grabEl };
+      }
+      return { id, rec, part: 'body', el: panelEl };
+    }
+
+    // Fallback: projected 3D quad raycast for strongly tilted panels
+    _ndc.x = (clientX / Math.max(1, window.innerWidth)) * 2 - 1;
+    _ndc.y = -(clientY / Math.max(1, window.innerHeight)) * 2 + 1;
+    _ray.setFromCamera(_ndc, this.engine.camera);
+    let best = null;
+    let bestDist = Infinity;
+    for (const rec of this.panels.values()) {
+      if (!rec.open || rec.flatOn) continue;
+      _v1.set(0, 0, 1).applyQuaternion(rec.anchorGroup.quaternion);
+      _plane.setFromNormalAndCoplanarPoint(_v1, rec.anchorGroup.position);
+      if (!_ray.ray.intersectPlane(_plane, _v2)) continue;
+      const dist = _ray.ray.origin.distanceTo(_v2);
+      if (dist >= bestDist) continue;
+      rec.anchorGroup.worldToLocal(_v2);
+      const pxX = _v2.x / 0.0024;
+      const pxY = -_v2.y / 0.0024;
+      const halfW = rec.widthPx * 0.5;
+      const halfH = rec.heightPx * 0.5;
+      if (Math.abs(pxX) <= halfW && Math.abs(pxY) <= halfH) {
+        bestDist = dist;
+        let part = 'body';
+        let targetEl = rec.root;
+        if (pxX >= halfW - 64 && pxY >= halfH - 64) {
+          part = 'resize';
+          targetEl = rec.root.querySelector('.resize-handle') || rec.root;
+        } else if (pxY >= halfH - 44) {
+          part = 'grab';
+          targetEl = rec.root.querySelector('.panel-grab') || rec.root;
+        }
+        best = { id: rec.id, rec, part, el: targetEl };
+      }
+    }
+    return best;
+  }
+
   hitTestPanel(clientX, clientY) {
-    const el = document.elementFromPoint(clientX, clientY);
-    const panelEl = el?.closest('.xr-panel');
-    return panelEl?.dataset?.panelId || null;
+    return this.panelAt(clientX, clientY)?.id || null;
   }
 
   screenToPanelLocal(panelId, clientX, clientY, outVec) {
@@ -486,17 +646,64 @@ export class PanelsManager {
     return true;
   }
 
-  onTwoHandScaleStart() {
-    const rec = this.panels.get(this.focusedPanelId);
-    if (rec) rec._baseScale = rec.layout.scale;
+  _findPanelNearPoints(x0, y0, x1, y1) {
+    const mx = (x0 + x1) * 0.5;
+    const my = (y0 + y1) * 0.5;
+    const direct = this.panelAt(mx, my) || this.panelAt(x0, y0) || this.panelAt(x1, y1);
+    if (direct) return direct.id;
+    // Generous proximity check near open panels
+    let bestId = null;
+    let bestDist = 140;
+    for (const rec of this.panels.values()) {
+      if (!rec.open || rec.flatOn) continue;
+      const r = rec.root.getBoundingClientRect();
+      if (r.width < 10) continue;
+      const dx = Math.max(r.left - mx, 0, mx - r.right);
+      const dy = Math.max(r.top - my, 0, my - r.bottom);
+      const d = Math.hypot(dx, dy);
+      if (d < bestDist) {
+        bestDist = d;
+        bestId = rec.id;
+      }
+    }
+    return bestId;
+  }
+
+  onTwoHandScaleStart(x0, y0, x1, y1) {
+    const nearId =
+      x0 !== undefined ? this._findPanelNearPoints(x0, y0, x1, y1) : this.focusedPanelId;
+    const id = nearId || this.focusedPanelId;
+    const rec = id ? this.panels.get(id) : null;
+    if (rec && rec.open && !rec.layout.pinned) {
+      this._twoHandTargetId = id;
+      this.focusedPanelId = id;
+      rec._baseScale = rec.layout.scale;
+      rec.root.classList.add('xr-panel-resizing');
+      this._showSizeBadge(rec, true);
+    } else {
+      this._twoHandTargetId = null;
+    }
+    return this._twoHandTargetId;
   }
 
   onTwoHandScale(factor) {
-    const rec = this.panels.get(this.focusedPanelId);
+    const rec = this._twoHandTargetId ? this.panels.get(this._twoHandTargetId) : null;
     if (!rec || !rec.open || rec.layout.pinned) return false;
     rec.layout.scale = Math.max(0.55, Math.min(2.0, +((rec._baseScale || 1) * factor).toFixed(2)));
     this._applyTransform(rec);
+    this._showSizeBadge(rec, true);
     return true;
+  }
+
+  onTwoHandScaleEnd() {
+    if (!this._twoHandTargetId) return;
+    const rec = this.panels.get(this._twoHandTargetId);
+    if (rec) {
+      rec.root.classList.remove('xr-panel-resizing');
+      this._showSizeBadge(rec, false);
+      this._persistPanelLayout(rec.id);
+    }
+    this._twoHandTargetId = null;
   }
 
   onDoublePinch(panelEl) {
@@ -1076,14 +1283,14 @@ export class PanelsManager {
     const body = document.createElement('div');
     body.className = 'panel-col guide-list';
     body.innerHTML = `
-      <div><strong>Pinch (&lt;0.34):</strong> Click UI / Drag Grab Handle / Tap Cinema</div>
-      <div><strong>Point + Dwell (0.5s):</strong> Hands-free radial click</div>
-      <div><strong>Empty Space Pinch + Vertical Drag:</strong> Passthrough Dimmer</div>
-      <div><strong>Hold Pinch (1.4s):</strong> Hands-free Recenter View</div>
-      <div><strong>Open Palm (0.45s):</strong> Summon Palm Radial Ring</div>
+      <div><strong>Claw Hand (0.35s):</strong> Summon Anchored Radial Menu</div>
+      <div><strong>Pinch (&lt;0.35):</strong> Click UI / Drag Frame / Resize Corner (⤡)</div>
+      <div><strong>Point + Dwell (0.42s):</strong> Magnetic Radial Orb Selection</div>
+      <div><strong>Empty Space Pinch + Vertical Drag (&gt;28px):</strong> Passthrough Dimmer</div>
+      <div><strong>Hold Pinch (1.4s):</strong> Hands-Free Recenter View</div>
       <div><strong>Fist (0.28s):</strong> Close Radial Ring &amp; Menus</div>
       <div><strong>Fist + Thumb Swipe:</strong> Seek ±10s (L/R) or Volume (U/D)</div>
-      <div><strong>2-Hand Pinch Spread:</strong> Resize Cinema / Panel / 3D Object</div>
+      <div><strong>1-Hand Corner / 2-Hand Spread:</strong> Resize Window / Cinema / 3D Object</div>
       <div><strong>Double-Pinch Panel:</strong> Focus / Unfocus Window</div>
       <div><strong>Hotkeys:</strong> Space Play · R Recenter · L Bed · V VR · T Theater · P Peek · B Voice</div>
     `;
