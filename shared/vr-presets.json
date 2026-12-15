@@ -1,0 +1,143 @@
+{
+  "appVersion": "1.1.0",
+  "repoUrl": "https://github.com/Manimanjar/mani-vr-vision",
+  "lensPresets": {
+    "VR_BOX_2": {
+      "id": "VR_BOX_2",
+      "label": "VR Box 2.0",
+      "ipd": 0.063,
+      "vrScale": 0.92,
+      "fov": 96,
+      "vignette": 0.28
+    },
+    "IRUSU": {
+      "id": "IRUSU",
+      "label": "Irusu Play VR",
+      "ipd": 0.064,
+      "vrScale": 0.96,
+      "fov": 100,
+      "vignette": 0.24
+    },
+    "JIODIVE": {
+      "id": "JIODIVE",
+      "label": "JioDive",
+      "ipd": 0.063,
+      "vrScale": 0.88,
+      "fov": 92,
+      "vignette": 0.30
+    },
+    "PROCUS": {
+      "id": "PROCUS",
+      "label": "Procus ONE",
+      "ipd": 0.0645,
+      "vrScale": 0.95,
+      "fov": 98,
+      "vignette": 0.25
+    },
+    "CUSTOM": {
+      "id": "CUSTOM",
+      "label": "Custom",
+      "ipd": 0.064,
+      "vrScale": 0.92,
+      "fov": 96,
+      "vignette": 0.25
+    }
+  },
+  "worlds": [
+    {
+      "id": "room",
+      "name": "MR Room",
+      "desc": "Mixed reality passthrough space",
+      "defaultPassthrough": 0.78
+    },
+    {
+      "id": "cinema",
+      "name": "IMAX Hall",
+      "desc": "3D theater seats with live Ambilight glow",
+      "defaultPassthrough": 0.0
+    },
+    {
+      "id": "amoled",
+      "name": "AMOLED Void",
+      "desc": "Pure #000000 zero-light immersion",
+      "defaultPassthrough": 0.0
+    },
+    {
+      "id": "space",
+      "name": "Space Nebula",
+      "desc": "GPU starfield & drifting cosmic nebula",
+      "defaultPassthrough": 0.0
+    },
+    {
+      "id": "moon",
+      "name": "Moon Surface",
+      "desc": "Cratered lunar horizon & Earthrise",
+      "defaultPassthrough": 0.0
+    },
+    {
+      "id": "ocean",
+      "name": "Starry Ocean",
+      "desc": "Shimmering night water reflecting Ambilight",
+      "defaultPassthrough": 0.0
+    },
+    {
+      "id": "rain",
+      "name": "Rainy Night",
+      "desc": "Cozy dark rain streaks & distant bokeh",
+      "defaultPassthrough": 0.0
+    }
+  ],
+  "bookmarks": [
+    {
+      "id": "youtube",
+      "name": "YouTube",
+      "url": "https://www.youtube.com",
+      "icon": "YT"
+    },
+    {
+      "id": "wikipedia",
+      "name": "Wikipedia",
+      "url": "https://en.wikipedia.org",
+      "icon": "W"
+    },
+    {
+      "id": "maps",
+      "name": "Google Maps",
+      "url": "https://maps.google.com",
+      "icon": "M"
+    },
+    {
+      "id": "hn",
+      "name": "Hacker News",
+      "url": "https://news.ycombinator.com",
+      "icon": "Y"
+    },
+    {
+      "id": "spotify",
+      "name": "Spotify Web",
+      "url": "https://open.spotify.com",
+      "icon": "S"
+    },
+    {
+      "id": "tradingview",
+      "name": "TradingView",
+      "url": "https://www.tradingview.com",
+      "icon": "TV"
+    }
+  ],
+  "voiceCommands": {
+    "play": ["play", "resume", "start video"],
+    "pause": ["pause", "stop", "hold"],
+    "forward": ["forward", "skip", "ahead", "next 10"],
+    "back": ["back", "rewind", "previous 10"],
+    "recenter": ["recenter", "center", "reset view"],
+    "lying down": ["lying down", "ceiling", "bed mode", "lie down"],
+    "theater": ["theater", "theater mode", "cinema mode"],
+    "peek": ["peek", "quick peek", "look outside"],
+    "room": ["room", "passthrough", "mixed reality"],
+    "cinema": ["cinema", "imax", "hall"],
+    "space": ["space", "nebula", "stars"],
+    "black": ["black", "amoled", "void", "dark"],
+    "vr mode": ["vr mode", "stereo", "sbs", "cardboard", "mono"]
+  }
+}

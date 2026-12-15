@@ -1,0 +1,18 @@
+{
+  "name": "Mani VR Vision",
+  "short_name": "Mani VR",
+  "description": "Zero-build WebGL + MediaPipe XR spatial cinema & mixed-reality workspace.",
+  "start_url": "./index.html",
+  "display": "fullscreen",
+  "orientation": "landscape",
+  "background_color": "#000000",
+  "theme_color": "#080C18",
+  "icons": [
+    {
+      "src": "./shared/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

@@ -3,6 +3,12 @@ name: Build & Release Signed APK
 on:
   push:
     branches: [ main ]
+    paths:
+      - 'app/**'
+      - 'gradle/**'
+      - '*.gradle*'
+      - 'shared/**'
+      - '.github/workflows/build-apk.yml'
   workflow_dispatch:
 
 jobs:

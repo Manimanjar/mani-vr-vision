@@ -1,0 +1,35 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <defs>
+    <radialGradient id="bgGlow" cx="50%" cy="46%" r="54%">
+      <stop offset="0%" stop-color="#132347"/>
+      <stop offset="65%" stop-color="#0D162E"/>
+      <stop offset="100%" stop-color="#080C18"/>
+    </radialGradient>
+    <linearGradient id="visorGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#142347"/>
+      <stop offset="100%" stop-color="#0B1329"/>
+    </linearGradient>
+    <filter id="cyanGlow" x="-25%" y="-25%" width="150%" height="150%">
+      <feGaussianBlur stdDeviation="8" result="blur"/>
+      <feMerge>
+        <feMergeNode in="blur"/>
+        <feMergeNode in="SourceGraphic"/>
+      </feMerge>
+    </filter>
+  </defs>
+
+  <rect width="512" height="512" rx="112" fill="#080C18"/>
+  <circle cx="256" cy="256" r="210" fill="url(#bgGlow)"/>
+
+  <!-- Outer Visor -->
+  <path d="M112 194 C112 164 136 150 170 150 L342 150 C376 150 400 164 400 194 L400 304 C400 338 372 356 338 356 L290 356 C276 356 266 332 256 332 C246 332 236 356 222 356 L174 356 C140 356 112 338 112 304 Z"
+        fill="url(#visorGrad)" stroke="#5EE0FF" stroke-width="14" stroke-linejoin="round" filter="url(#cyanGlow)"/>
+
+  <!-- Inner Trim -->
+  <path d="M136 204 C136 184 152 174 176 174 L336 174 C360 174 376 184 376 204 L376 294 C376 318 356 332 332 332 L294 332 C280 332 270 308 256 308 C242 308 232 332 218 332 L180 332 C156 332 136 318 136 294 Z"
+        fill="none" stroke="#2277B8" stroke-width="6" stroke-linejoin="round"/>
+
+  <!-- Cyan M Monogram -->
+  <path d="M174 294 L174 208 L256 270 L338 208 L338 294"
+        fill="none" stroke="#5EE0FF" stroke-width="20" stroke-linecap="round" stroke-linejoin="round" filter="url(#cyanGlow)"/>
+</svg>
