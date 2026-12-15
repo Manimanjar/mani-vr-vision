@@ -30,6 +30,7 @@ import androidx.media3.exoplayer.audio.DefaultAudioSink
 import com.manivr.vision.engine.ProjectionMode
 import com.manivr.vision.engine.SpatialPanel
 import com.manivr.vision.engine.SpatialRenderer
+import com.manivr.vision.engine.VrPrefs
 import java.nio.ByteBuffer
 import kotlin.math.abs
 import kotlin.math.min
@@ -52,11 +53,22 @@ data class MediaTrackInfo(
 @OptIn(UnstableApi::class)
 class CinemaPlayerManager(
     private val context: Context,
-    private val renderer: SpatialRenderer
+    private val renderer: SpatialRenderer,
+    private val vrPrefs: VrPrefs = VrPrefs(context)
 ) {
     private val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
     private val mainHandler = Handler(Looper.getMainLooper())
     private val btSyncProcessor = BtSyncAudioProcessor()
+    private var pendingResumeCheck = false
+
+    private val resumeSaveTicker = object : Runnable {
+        override fun run() {
+            if (isVideoActive && isPlaying()) {
+                saveCurrentPlaybackPosition()
+            }
+            mainHandler.postDelayed(this, 5000L)
+        }
+    }
 
     val subtitlePanel = SpatialPanel(
         id = SUBTITLE_PANEL_ID,
@@ -123,6 +135,25 @@ class CinemaPlayerManager(
                 }
 
                 override fun onPlaybackStateChanged(playbackState: Int) {
+                    if (playbackState == Player.STATE_READY && pendingResumeCheck) {
+                        pendingResumeCheck = false
+                        val uri = currentMediaUri
+                        val dur = getDurationMs()
+                        if (uri != null && dur > 0L) {
+                            val saved = vrPrefs.getVideoResumePosition(uri.toString())
+                            if (saved > 5000L && saved < (dur * 95L) / 100L) {
+                                player?.seekTo(saved)
+                            }
+                        }
+                    } else if (playbackState == Player.STATE_ENDED) {
+                        val endedUri = currentMediaUri
+                        if (endedUri != null) {
+                            vrPrefs.saveVideoResumePosition(endedUri.toString(), 0L)
+                            if (renderer.config.autoNextVideo) {
+                                playNextInFolder(endedUri)
+                            }
+                        }
+                    }
                     onPlaybackStateChanged?.invoke()
                 }
 
@@ -163,12 +194,14 @@ class CinemaPlayerManager(
     }
 
     fun playUri(uri: Uri, saveToRecents: Boolean = false) {
+        saveCurrentPlaybackPosition()
         onBeforeVideoAttach?.invoke()
         isVideoActive = true
         val exo = ensurePlayer()
         attachVideoSurface()
         currentMediaUri = uri
         currentSubtitleUri = null
+        pendingResumeCheck = true
         if (saveToRecents) {
             saveRecentStream(uri.toString())
         }
@@ -177,14 +210,41 @@ class CinemaPlayerManager(
         exo.prepare()
         exo.playWhenReady = true
         drawSubtitleText("")
+        mainHandler.removeCallbacks(resumeSaveTicker)
+        mainHandler.postDelayed(resumeSaveTicker, 5000L)
     }
 
     fun stopToHome() {
+        saveCurrentPlaybackPosition()
+        mainHandler.removeCallbacks(resumeSaveTicker)
         isVideoActive = false
         player?.stop()
         player?.clearVideoSurface()
         drawSubtitleText("")
         onReturnedToHome?.invoke()
+    }
+
+    fun saveCurrentPlaybackPosition() {
+        val uri = currentMediaUri ?: return
+        val exo = player ?: return
+        val pos = exo.currentPosition
+        val dur = exo.duration
+        if (pos > 0L && (dur <= 0L || pos < (dur * 95L) / 100L)) {
+            vrPrefs.saveVideoResumePosition(uri.toString(), pos)
+        } else if (dur > 0L && pos >= (dur * 95L) / 100L) {
+            vrPrefs.saveVideoResumePosition(uri.toString(), 0L)
+        }
+    }
+
+    private fun playNextInFolder(endedUri: Uri) {
+        val items = queryLocalVideos()
+        val cur = items.firstOrNull { it.uri == endedUri } ?: return
+        val folderItems = items.filter { it.folder == cur.folder }
+        val idx = folderItems.indexOfFirst { it.uri == endedUri }
+        if (idx >= 0 && idx + 1 < folderItems.size) {
+            val next = folderItems[idx + 1]
+            mainHandler.post { playUri(next.uri) }
+        }
     }
 
     fun playUrl(url: String) {
@@ -391,10 +451,13 @@ class CinemaPlayerManager(
     }
 
     fun pausePlayback() {
+        saveCurrentPlaybackPosition()
         player?.pause()
     }
 
     fun release() {
+        saveCurrentPlaybackPosition()
+        mainHandler.removeCallbacks(resumeSaveTicker)
         player?.release()
         player = null
         isPlayerInitialized = false

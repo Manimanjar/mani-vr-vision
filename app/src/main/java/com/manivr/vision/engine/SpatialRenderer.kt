@@ -15,8 +15,11 @@ import java.util.concurrent.atomic.AtomicBoolean
 import javax.microedition.khronos.egl.EGLConfig
 import javax.microedition.khronos.opengles.GL10
 import kotlin.math.abs
+import kotlin.math.asin
+import kotlin.math.atan2
 import kotlin.math.sqrt
 import kotlin.math.tan
+import com.manivr.vision.ui.RadialAppRing
 
 class SpatialRenderer(
     private val context: Context,
@@ -130,7 +133,44 @@ class SpatialRenderer(
     var onGlSurfaceReady: (() -> Unit)? = null
 
     @Volatile
+    var onEnvironmentChanged: ((EnvironmentMode) -> Unit)? = null
+
+    @Volatile
     var grabbedPanel: SpatialPanel? = null
+
+    val radialAppRing = RadialAppRing()
+    val sandboxManager = SpatialSandboxManager()
+    var snapshotManager: SnapshotManager? = null
+    private val pendingSnapshot = AtomicBoolean(false)
+
+    // Quick Peek 5s passthrough state
+    private val quickPeekLock = Any()
+    @Volatile
+    var isQuickPeekActive: Boolean = false
+        private set
+    private var quickPeekStartMs: Long = 0L
+    private var quickPeekPrevEnv: EnvironmentMode = EnvironmentMode.AMOLED_VOID
+    private var quickPeekPrevDimmer: Float = 0.85f
+
+    // Theater Mode restore state
+    private data class TheaterRestoreState(
+        val panelId: String,
+        val yawDeg: Float,
+        val pitchDeg: Float,
+        val distanceM: Float,
+        val curvatureDeg: Float,
+        val envMode: EnvironmentMode,
+        val dimmer: Float,
+        val dockVisible: Boolean,
+        val showSkeleton: Boolean,
+        val primaryCurvatureDeg: Float,
+        val projectionMode: ProjectionMode
+    )
+
+    @Volatile
+    var isTheaterModeActive: Boolean = false
+        private set
+    private var theaterRestoreState: TheaterRestoreState? = null
 
     private var startTimeNs: Long = 0L
 
@@ -158,6 +198,8 @@ class SpatialRenderer(
         reticleShader = GlShaders.ReticleAndRayShader()
         handSkeletonShader = GlShaders.HandSkeletonShader()
         initHandSkeletonGlBuffers()
+        radialAppRing.initGl()
+        sandboxManager.initGl()
 
         fullscreenQuad = GlMeshes.createFullscreenQuadMesh()
         passthroughQuad = GlMeshes.createFlatQuadMesh(widthM = 2.0f, heightM = 2.0f)
@@ -231,14 +273,15 @@ class SpatialRenderer(
 
         orientationTracker.getHeadMatrix(headViewMatrix)
         orientationTracker.getForwardRay(forwardRay)
+        updateQuickPeekIfActive()
 
         grabbedPanel?.let { grabbed ->
             if (grabbed.visible) {
                 val targetYaw = Math.toDegrees(
-                    kotlin.math.atan2(forwardRay[0].toDouble(), -forwardRay[2].toDouble())
+                    atan2(forwardRay[0].toDouble(), -forwardRay[2].toDouble())
                 ).toFloat()
                 val targetPitch = Math.toDegrees(
-                    kotlin.math.asin(forwardRay[1].coerceIn(-0.95f, 0.95f).toDouble())
+                    asin(forwardRay[1].coerceIn(-0.95f, 0.95f).toDouble())
                 ).toFloat()
                 grabbed.yawDeg = targetYaw
                 grabbed.pitchDeg = targetPitch
@@ -262,7 +305,11 @@ class SpatialRenderer(
             presentBarrelDistorted(cfg)
         } else {
             renderEyeToFbo(leftEyeFbo!!, eyeIndex = 0, ipdOffset = 0f, elapsedSec = elapsedSec, cfg = cfg)
-            presentMonoFullscreen()
+            presentMonoFullscreen(cfg)
+        }
+
+        if (pendingSnapshot.compareAndSet(true, false)) {
+            snapshotManager?.captureFromGlFramebuffer(surfaceWidth, surfaceHeight)
         }
     }
 
@@ -316,6 +363,10 @@ class SpatialRenderer(
 
         // 2. Spatial Panels / VR180 / VR360 Screen
         renderSpatialPanels(eyeIndex, cfg)
+
+        // 2b. 3D Sandbox (Air Draw, 3D Objects, Pop Game) & Palm-Anchored Radial App Ring
+        sandboxManager.render(eyeViewMatrix, projMatrix, elapsedSec)
+        radialAppRing.render(eyeViewMatrix, projMatrix)
 
         // 3. Live Hand Skeletons + Laser + Gaze Reticle
         renderHandSkeletons(aspect, cfg)
@@ -426,6 +477,7 @@ class SpatialRenderer(
     }
 
     private fun renderHandSkeletons(eyeAspect: Float, cfg: VrConfig) {
+        if (!cfg.showHandSkeleton) return
         val shader = handSkeletonShader ?: return
         if (handVaoId == 0 || handVboId == 0) return
 
@@ -659,6 +711,8 @@ class SpatialRenderer(
         GLES30.glUniform1f(shader.uAspect, eyeAspect)
         GLES30.glUniform1i(shader.uIsSbs, 1)
         GLES30.glUniform3f(shader.uChromaticAberration, 0.992f, 1.0f, 1.008f)
+        GLES30.glUniform1f(shader.uWarmth, cfg.screenWarmth)
+        GLES30.glUniform1f(shader.uBrightness, cfg.screenBrightness)
         GLES30.glUniform1i(shader.uTexture, 0)
         GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
 
@@ -677,7 +731,7 @@ class SpatialRenderer(
         GLES30.glEnable(GLES30.GL_DEPTH_TEST)
     }
 
-    private fun presentMonoFullscreen() {
+    private fun presentMonoFullscreen(cfg: VrConfig) {
         val shader = barrelShader ?: return
         val quad = fullscreenQuad ?: return
         GLES30.glDisable(GLES30.GL_DEPTH_TEST)
@@ -687,6 +741,8 @@ class SpatialRenderer(
 
         GLES30.glUseProgram(shader.program)
         GLES30.glUniform1i(shader.uIsSbs, 0)
+        GLES30.glUniform1f(shader.uWarmth, cfg.screenWarmth)
+        GLES30.glUniform1f(shader.uBrightness, cfg.screenBrightness)
         GLES30.glUniform1i(shader.uTexture, 0)
         GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
         GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, leftEyeFbo!!.colorTexId)
@@ -870,9 +926,234 @@ class SpatialRenderer(
         }
     }
 
+    fun getAllPanels(): List<SpatialPanel> = panels.toList()
+
     fun getPrimaryPanel(): SpatialPanel? = if (::primaryPanel.isInitialized) primaryPanel else null
 
     fun getPassthroughSurfaceTexture(): SurfaceTexture? = passthroughSurfaceTexture
+
+    fun requestSnapshot() {
+        pendingSnapshot.set(true)
+    }
+
+    fun normalizedHandToWorldPoint(normX: Float, normY: Float, normZ: Float, outWorld: FloatArray) {
+        val cfg = config
+        val aspect = if (cfg.sbsEnabled) {
+            ((surfaceWidth / 2f) / surfaceHeight.coerceAtLeast(1)).coerceAtLeast(0.5f)
+        } else {
+            (surfaceWidth.toFloat() / surfaceHeight.coerceAtLeast(1)).coerceAtLeast(0.5f)
+        }
+        val tanHalfFov = tan(Math.toRadians(cfg.fovDeg * 0.5)).toFloat()
+        val depth = -1.25f
+        val halfH = (-depth) * tanHalfFov
+        val halfW = halfH * maxOf(aspect, passthroughController.aspectRatio)
+
+        val cx = (normX - 0.5f) * 2f * halfW
+        val cy = (0.5f - normY) * 2f * halfH
+        val cz = depth + normZ * 0.25f
+
+        val hv = FloatArray(16)
+        synchronized(raySnapshotLock) {
+            System.arraycopy(snapshotHeadView, 0, hv, 0, 16)
+        }
+        // headView is orthonormal world->camera; transpose transforms camera->world
+        outWorld[0] = hv[0] * cx + hv[1] * cy + hv[2] * cz
+        outWorld[1] = hv[4] * cx + hv[5] * cy + hv[6] * cz
+        outWorld[2] = hv[8] * cx + hv[9] * cy + hv[10] * cz
+    }
+
+    fun triggerQuickPeek() {
+        val changedEnv: EnvironmentMode?
+        synchronized(quickPeekLock) {
+            val now = System.currentTimeMillis()
+            if (!isQuickPeekActive) {
+                quickPeekPrevEnv = config.environmentMode
+                quickPeekPrevDimmer = config.passthroughDimmer
+                isQuickPeekActive = true
+            }
+            quickPeekStartMs = now
+            val next = config.copy(environmentMode = EnvironmentMode.PASSTHROUGH, passthroughDimmer = 0f)
+            changedEnv = if (config.environmentMode != EnvironmentMode.PASSTHROUGH) EnvironmentMode.PASSTHROUGH else null
+            config = next
+            passthroughController.dimmerAlpha = 0f
+            syncPassthroughPowerState()
+        }
+        changedEnv?.let { onEnvironmentChanged?.invoke(it) }
+    }
+
+    private fun updateQuickPeekIfActive() {
+        var restoreEnv: EnvironmentMode? = null
+        synchronized(quickPeekLock) {
+            if (!isQuickPeekActive) return
+            val elapsed = System.currentTimeMillis() - quickPeekStartMs
+            val targetAlpha: Float
+            if (elapsed < 350L) {
+                val t = (elapsed / 350f).coerceIn(0f, 1f)
+                val base = if (quickPeekPrevEnv == EnvironmentMode.PASSTHROUGH) quickPeekPrevDimmer else 0f
+                targetAlpha = base + (1.0f - base) * t
+            } else if (elapsed < 4650L) {
+                targetAlpha = 1.0f
+            } else if (elapsed < 5000L) {
+                val t = ((elapsed - 4650L) / 350f).coerceIn(0f, 1f)
+                val end = if (quickPeekPrevEnv == EnvironmentMode.PASSTHROUGH) quickPeekPrevDimmer else 0f
+                targetAlpha = 1.0f + (end - 1.0f) * t
+            } else {
+                isQuickPeekActive = false
+                val restored = config.copy(
+                    environmentMode = quickPeekPrevEnv,
+                    passthroughDimmer = quickPeekPrevDimmer
+                )
+                val oldEnv = config.environmentMode
+                config = restored
+                passthroughController.dimmerAlpha = quickPeekPrevDimmer
+                syncPassthroughPowerState()
+                if (oldEnv != quickPeekPrevEnv) {
+                    restoreEnv = quickPeekPrevEnv
+                }
+                targetAlpha = quickPeekPrevDimmer
+            }
+            passthroughController.dimmerAlpha = targetAlpha
+        }
+        restoreEnv?.let { onEnvironmentChanged?.invoke(it) }
+    }
+
+    fun toggleTheaterMode(
+        activePanelId: String,
+        dockPanel: SpatialPanel?,
+        onStateChanged: () -> Unit
+    ): Boolean {
+        val target = getPanel(activePanelId) ?: getPrimaryPanel() ?: return false
+        if (!isTheaterModeActive) {
+            val dir = FloatArray(3)
+            orientationTracker.getForwardRay(dir)
+            val headYaw = Math.toDegrees(atan2(dir[0].toDouble(), -dir[2].toDouble())).toFloat()
+            val headPitch = Math.toDegrees(asin(dir[1].coerceIn(-0.95f, 0.95f).toDouble())).toFloat()
+
+            theaterRestoreState = TheaterRestoreState(
+                panelId = target.id,
+                yawDeg = target.yawDeg,
+                pitchDeg = target.pitchDeg,
+                distanceM = target.distanceM,
+                curvatureDeg = target.curvatureDeg,
+                envMode = config.environmentMode,
+                dimmer = config.passthroughDimmer,
+                dockVisible = dockPanel?.visible ?: true,
+                showSkeleton = config.showHandSkeleton,
+                primaryCurvatureDeg = primaryCurvatureDeg,
+                projectionMode = config.projectionMode
+            )
+            isTheaterModeActive = true
+
+            target.visible = true
+            target.yawDeg = headYaw
+            if (target.id == PRIMARY_PANEL_ID) {
+                primaryTiltDeg = headPitch
+                primaryCurvatureDeg = 56f
+                updateConfig(
+                    config.copy(
+                        environmentMode = EnvironmentMode.AMOLED_VOID,
+                        passthroughDimmer = 0f,
+                        showHandSkeleton = false,
+                        projectionMode = if (config.projectionMode == ProjectionMode.FLAT_2D) {
+                            ProjectionMode.CURVED_IMAX
+                        } else {
+                            config.projectionMode
+                        }
+                    )
+                )
+            } else {
+                target.pitchDeg = headPitch
+                target.distanceM = 2.1f
+                target.curvatureDeg = 52f
+                updateConfig(
+                    config.copy(
+                        environmentMode = EnvironmentMode.AMOLED_VOID,
+                        passthroughDimmer = 0f,
+                        showHandSkeleton = false
+                    )
+                )
+            }
+            dockPanel?.visible = false
+        } else {
+            val saved = theaterRestoreState
+            isTheaterModeActive = false
+            theaterRestoreState = null
+            if (saved != null) {
+                val restoredPanel = getPanel(saved.panelId)
+                if (restoredPanel != null) {
+                    restoredPanel.yawDeg = saved.yawDeg
+                    restoredPanel.pitchDeg = saved.pitchDeg
+                    restoredPanel.distanceM = saved.distanceM
+                    restoredPanel.curvatureDeg = saved.curvatureDeg
+                }
+                if (saved.panelId == PRIMARY_PANEL_ID) {
+                    primaryTiltDeg = saved.pitchDeg
+                    primaryCurvatureDeg = saved.primaryCurvatureDeg
+                }
+                dockPanel?.visible = saved.dockVisible
+                updateConfig(
+                    config.copy(
+                        environmentMode = saved.envMode,
+                        passthroughDimmer = saved.dimmer,
+                        showHandSkeleton = saved.showSkeleton,
+                        projectionMode = saved.projectionMode
+                    )
+                )
+            }
+        }
+        onStateChanged()
+        return isTheaterModeActive
+    }
+
+    fun bringAllHere() {
+        val dir = FloatArray(3)
+        orientationTracker.getForwardRay(dir)
+        val headYaw = Math.toDegrees(atan2(dir[0].toDouble(), -dir[2].toDouble())).toFloat()
+        val headPitch = Math.toDegrees(asin(dir[1].coerceIn(-0.95f, 0.95f).toDouble())).toFloat()
+
+        primaryPanel.yawDeg = headYaw
+        primaryTiltDeg = headPitch
+
+        val visibleSecondaries = panels.filter {
+            it.visible &&
+                it.id != PRIMARY_PANEL_ID &&
+                it.id != "spatial_dock" &&
+                it.id != "cinema_subtitles"
+        }
+        val dock = getPanel("spatial_dock")
+        if (dock != null && dock.visible) {
+            dock.yawDeg = headYaw
+            dock.pitchDeg = (headPitch - 18f).coerceIn(-60f, 60f)
+        }
+
+        val count = visibleSecondaries.size
+        val stepDeg = 34f
+        visibleSecondaries.forEachIndexed { idx, p ->
+            val offset = (idx - (count - 1) * 0.5f) * stepDeg
+            p.yawDeg = headYaw + offset
+            p.pitchDeg = headPitch
+        }
+        sandboxManager.recenterAllObjects(dir)
+    }
+
+    fun resetLayout(vrPrefs: VrPrefs) {
+        isTheaterModeActive = false
+        theaterRestoreState = null
+        for (panel in panels) {
+            panel.resetToDefaults()
+        }
+        primaryTiltDeg = 0f
+        primaryCurvatureDeg = 56f
+        val next = config.copy(
+            screenScale = 1.0f,
+            screenDistanceM = 3.0f,
+            showHandSkeleton = true
+        )
+        updateConfig(next)
+        vrPrefs.clearPanelLayouts()
+        vrPrefs.save(next)
+        sandboxManager.resetAll()
+    }
 
     fun addSecondaryPanel(panel: SpatialPanel) {
         if (panels.none { it.id == panel.id }) {
@@ -905,9 +1186,15 @@ class SpatialRenderer(
     }
 
     fun updateConfig(newConfig: VrConfig) {
+        val prevEnv = config.environmentMode
         config = newConfig
-        passthroughController.dimmerAlpha = newConfig.passthroughDimmer
+        if (!isQuickPeekActive) {
+            passthroughController.dimmerAlpha = newConfig.passthroughDimmer
+        }
         syncPassthroughPowerState()
+        if (prevEnv != newConfig.environmentMode) {
+            onEnvironmentChanged?.invoke(newConfig.environmentMode)
+        }
     }
 
     fun toggleSbsMode(): Boolean {
@@ -974,6 +1261,9 @@ class SpatialRenderer(
         cinemaHallMesh?.release(); cinemaHallMesh = null
         reticleQuad?.release(); reticleQuad = null
         rayMesh?.release(); rayMesh = null
+
+        radialAppRing.releaseGl()
+        sandboxManager.releaseGl()
 
         videoShader?.release(); videoShader = null
         nebulaShader?.release(); nebulaShader = null

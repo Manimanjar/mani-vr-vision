@@ -45,5 +45,10 @@ data class VrConfig(
     val lock120Hz: Boolean = true,
     val sbsEnabled: Boolean = true,
     val passthroughDimmer: Float = 0.85f,
-    val renderScale: Float = 0.90f
+    val renderScale: Float = 0.90f,
+    val swapHands: Boolean = false,
+    val showHandSkeleton: Boolean = true,
+    val screenWarmth: Float = 0.0f,
+    val screenBrightness: Float = 1.0f,
+    val autoNextVideo: Boolean = true
 )

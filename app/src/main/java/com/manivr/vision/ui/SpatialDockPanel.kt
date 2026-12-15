@@ -40,7 +40,16 @@ class SpatialDockPanel(
     private val onPickSafSubtitle: () -> Unit,
     private val onVoiceMicClick: () -> Unit,
     private val onToggleHands: () -> Boolean,
-    private val onSyncPrimaryInteractive: (Boolean) -> Unit
+    private val onSyncPrimaryInteractive: (Boolean) -> Unit,
+    private val onQuickPeek: () -> Unit,
+    private val onSnapshot: () -> Unit,
+    private val onToggleClock: () -> Unit,
+    private val onToggleWeather: () -> Unit,
+    private val onToggleGuide: () -> Unit,
+    private val onToggleTheater: (String) -> Unit,
+    private val onBringAllHere: () -> Unit,
+    private val onResetLayout: () -> Unit,
+    private val onLayoutChanged: () -> Unit
 ) {
     private val uiHandler = Handler(Looper.getMainLooper())
 
@@ -95,7 +104,23 @@ class SpatialDockPanel(
     val appsDrawerHost: VirtualPanelHost
     private var cinemaHomeHost: VirtualPanelHost? = null
 
+    private val extraHosts = ArrayList<VirtualPanelHost>()
     private var allHosts: List<VirtualPanelHost> = emptyList()
+
+    fun registerExtraHost(host: VirtualPanelHost) {
+        if (extraHosts.none { it.panel.id == host.panel.id }) {
+            extraHosts.add(host)
+            rebuildAllHosts()
+        }
+    }
+
+    private fun rebuildAllHosts() {
+        val list = ArrayList<VirtualPanelHost>()
+        cinemaHomeHost?.let { list.add(it) }
+        list.addAll(listOf(dockHost, cinemaControlsHost, calibrationHost, appsDrawerHost, browserPanel.host))
+        list.addAll(extraHosts)
+        allHosts = list
+    }
 
     private var playPauseBtn: Button? = null
     private var timeLabel: TextView? = null
@@ -148,12 +173,22 @@ class SpatialDockPanel(
             appContext = context,
             panel = calibrationPanel,
             virtualWidth = 1120,
-            virtualHeight = 720,
+            virtualHeight = 760,
             densityDpi = 220,
             transparentBackground = false
         ) { ctx, _ ->
-            CalibrationDialogView(ctx, calibrationPanel, renderer, vrPrefs) {
+            CalibrationDialogView(
+                ctx = ctx,
+                panel = calibrationPanel,
+                renderer = renderer,
+                vrPrefs = vrPrefs,
+                onBringAllHere = onBringAllHere,
+                onResetLayout = onResetLayout,
+                onLayoutChanged = onLayoutChanged,
+                onStatusToast = { msg -> showStatusToast(msg) }
+            ) {
                 calibrationPanel.visible = false
+                onLayoutChanged()
             }
         }
 
@@ -166,7 +201,7 @@ class SpatialDockPanel(
             transparentBackground = false
         ) { ctx, _ -> buildAppsDrawerView(ctx) }
 
-        allHosts = listOf(dockHost, cinemaControlsHost, calibrationHost, appsDrawerHost, browserPanel.host)
+        rebuildAllHosts()
 
         cinemaManager.onBeforeVideoAttach = {
             cinemaHomeHost?.release()
@@ -224,7 +259,7 @@ class SpatialDockPanel(
             transparentBackground = false
         ) { ctx, host -> buildCinemaHomeView(ctx, host) }
         cinemaHomeHost = homeHost
-        allHosts = listOf(homeHost, dockHost, cinemaControlsHost, calibrationHost, appsDrawerHost, browserPanel.host)
+        rebuildAllHosts()
     }
 
     private fun attachCinemaHomeIfIdle() {
@@ -342,7 +377,7 @@ class SpatialDockPanel(
             setPadding(18, 14, 18, 14)
         }
 
-        // Row 1 (Big Quest-scale launcher tiles): [Cinema] [YouTube] [Browser] [Apps] [Worlds] [Calibration]
+        // Row 1 (Big Quest-scale launcher tiles)
         val row1 = LinearLayout(ctx).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER
@@ -354,6 +389,7 @@ class SpatialDockPanel(
             } else {
                 showCinemaControls()
             }
+            onLayoutChanged()
         })
 
         row1.addView(dockTileButton(ctx, "YouTube", fillColor = Color.rgb(176, 32, 42)) {
@@ -370,6 +406,7 @@ class SpatialDockPanel(
             } else {
                 showAppsDrawer()
             }
+            onLayoutChanged()
         })
 
         val worldsBtn = dockTileButton(ctx, "Worlds: ${shortEnv(renderer.config.environmentMode)}") {
@@ -380,15 +417,20 @@ class SpatialDockPanel(
         dockWorldsBtn = worldsBtn
         row1.addView(worldsBtn)
 
-        row1.addView(dockTileButton(ctx, "Calibration") {
+        row1.addView(dockTileButton(ctx, "Clock") { onToggleClock() })
+        row1.addView(dockTileButton(ctx, "Weather") { onToggleWeather() })
+        row1.addView(dockTileButton(ctx, "Guide") { onToggleGuide() })
+
+        row1.addView(dockTileButton(ctx, "Settings") {
             calibrationPanel.visible = !calibrationPanel.visible
             if (calibrationPanel.visible && calibrationPanel.surface != null) {
                 calibrationHost.attach()
             }
+            onLayoutChanged()
         })
         root.addView(row1)
 
-        // Row 2 (Controls): [Dimmer Slider 0-100%] [VR SBS / Mono] [Recenter] [Bed Mode] [Hands ON/OFF]
+        // Row 2 (Controls)
         val row2 = LinearLayout(ctx).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER
@@ -398,18 +440,18 @@ class SpatialDockPanel(
         val dimLabel = SpatialUiStyle.labelText(
             ctx,
             "Dim ${(renderer.config.passthroughDimmer * 100).roundToInt()}%",
-            sizeSp = 17f
+            sizeSp = 16f
         ).apply {
             typeface = Typeface.DEFAULT_BOLD
-            setPadding(8, 0, 8, 0)
+            setPadding(6, 0, 6, 0)
         }
         row2.addView(dimLabel)
 
         val dimSeek = SeekBar(ctx).apply {
             max = 100
             progress = (renderer.config.passthroughDimmer * 100).roundToInt()
-            layoutParams = LinearLayout.LayoutParams(240, LinearLayout.LayoutParams.WRAP_CONTENT)
-                .apply { setMargins(4, 0, 10, 0) }
+            layoutParams = LinearLayout.LayoutParams(190, LinearLayout.LayoutParams.WRAP_CONTENT)
+                .apply { setMargins(4, 0, 8, 0) }
             setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
                 override fun onProgressChanged(sb: SeekBar?, p: Int, fromUser: Boolean) {
                     if (fromUser) {
@@ -441,6 +483,14 @@ class SpatialDockPanel(
             renderer.recenterLyingDown()
         })
 
+        row2.addView(dockTileButton(ctx, "Peek", fillColor = Color.rgb(32, 118, 132)) {
+            onQuickPeek()
+        })
+
+        row2.addView(dockTileButton(ctx, "Snap") {
+            onSnapshot()
+        })
+
         val handsBtn = dockTileButton(ctx, "Hands: ON", accent = true) {
             val active = onToggleHands()
             dockHandsBtn?.text = if (active) "Hands: ON" else "Hands: OFF"
@@ -450,6 +500,15 @@ class SpatialDockPanel(
 
         row2.addView(dockTileButton(ctx, "Mic") {
             onVoiceMicClick()
+        })
+
+        row2.addView(SpatialUiStyle.pillButton(ctx, "−") {
+            dockPanel.resizeBy(0.90f)
+            onLayoutChanged()
+        })
+        row2.addView(SpatialUiStyle.pillButton(ctx, "+") {
+            dockPanel.resizeBy(1.12f)
+            onLayoutChanged()
         })
 
         root.addView(row2)
@@ -485,6 +544,9 @@ class SpatialDockPanel(
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
         }
         header.addView(titleTv)
+        header.addView(dockTileButton(ctx, "Theater") {
+            onToggleTheater(SpatialRenderer.PRIMARY_PANEL_ID)
+        })
         header.addView(dockTileButton(ctx, "Open YouTube", fillColor = Color.rgb(176, 32, 42)) {
             browserPanel.openUrl("https://m.youtube.com", sideBySide = false)
         })
@@ -631,7 +693,19 @@ class SpatialDockPanel(
                 title = "Android Apps (Shizuku Floating Display)",
                 panel = appsDrawerPanel,
                 renderer = renderer,
-                onClose = { appsDrawerPanel.visible = false }
+                onTheaterClick = {
+                    val targetId = if (shizukuAppRunner.appPanel.visible) {
+                        ShizukuAppRunner.PANEL_ID
+                    } else {
+                        APPS_DRAWER_PANEL_ID
+                    }
+                    onToggleTheater(targetId)
+                },
+                onLayoutChanged = onLayoutChanged,
+                onClose = {
+                    appsDrawerPanel.visible = false
+                    onLayoutChanged()
+                }
             )
         )
 
@@ -716,7 +790,12 @@ class SpatialDockPanel(
                 title = "IMAX Cinema & Media3 Player",
                 panel = cinemaControlsPanel,
                 renderer = renderer,
-                onClose = { cinemaControlsPanel.visible = false }
+                onTheaterClick = { onToggleTheater(SpatialRenderer.PRIMARY_PANEL_ID) },
+                onLayoutChanged = onLayoutChanged,
+                onClose = {
+                    cinemaControlsPanel.visible = false
+                    onLayoutChanged()
+                }
             )
         )
 
@@ -747,6 +826,19 @@ class SpatialDockPanel(
         transport.addView(SpatialUiStyle.pillButton(ctx, "+10s") { cinemaManager.seekByMs(10_000L) })
         transport.addView(SpatialUiStyle.pillButton(ctx, "+30s") { cinemaManager.seekByMs(30_000L) })
         transport.addView(SpatialUiStyle.pillButton(ctx, "Home") { cinemaManager.stopToHome() })
+        lateinit var autoNextBtn: Button
+        autoNextBtn = SpatialUiStyle.pillButton(
+            ctx,
+            "Auto-Next: ${if (renderer.config.autoNextVideo) "ON" else "OFF"}",
+            accent = renderer.config.autoNextVideo
+        ) {
+            val nextVal = !renderer.config.autoNextVideo
+            val updated = renderer.config.copy(autoNextVideo = nextVal)
+            renderer.updateConfig(updated)
+            vrPrefs.save(updated)
+            autoNextBtn.text = "Auto-Next: ${if (nextVal) "ON" else "OFF"}"
+        }
+        transport.addView(autoNextBtn)
 
         val tLabel = SpatialUiStyle.labelText(ctx, "00:00 / 00:00").apply {
             setPadding(12, 0, 12, 0)

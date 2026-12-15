@@ -2,6 +2,7 @@ package com.manivr.vision.browser
 
 import android.annotation.SuppressLint
 import android.content.Context
+import android.content.Intent
 import android.graphics.Color
 import android.net.Uri
 import android.view.Gravity
@@ -19,18 +20,23 @@ import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
+import android.widget.Toast
 import com.manivr.vision.engine.SpatialPanel
 import com.manivr.vision.engine.SpatialRenderer
 import com.manivr.vision.engine.SpatialSnapper
+import com.manivr.vision.engine.VrPrefs
 import com.manivr.vision.ui.SpatialUiStyle
 import com.manivr.vision.ui.VirtualPanelHost
 import java.io.ByteArrayInputStream
 
 class SpatialBrowserPanel(
     private val context: Context,
-    private val renderer: SpatialRenderer
+    private val renderer: SpatialRenderer,
+    private val vrPrefs: VrPrefs = VrPrefs(context)
 ) {
     private val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    var onLayoutChanged: (() -> Unit)? = null
+    var onToggleTheater: (() -> Unit)? = null
 
     val panel = SpatialPanel(
         id = PANEL_ID,
@@ -48,7 +54,7 @@ class SpatialBrowserPanel(
 
     private var webView: WebView? = null
     private var urlBar: EditText? = null
-    private var initialLoadUrl: String = "https://m.youtube.com"
+    private var initialLoadUrl: String = vrPrefs.getLastBrowserUrl()
     private var desktopMode: Boolean = true
     private var adBlockEnabled: Boolean = true
     private var fullscreenContainer: FrameLayout? = null
@@ -88,10 +94,12 @@ class SpatialBrowserPanel(
             panel.distanceM = 2.35f
         }
         attachIfReady()
+        onLayoutChanged?.invoke()
     }
 
     fun openUrl(url: String, sideBySide: Boolean = false) {
         showFrontOrSide(sideBySide = sideBySide)
+        vrPrefs.saveLastBrowserUrl(url)
         urlBar?.post {
             loadUrlOrSearch(url)
         }
@@ -100,8 +108,13 @@ class SpatialBrowserPanel(
         }
     }
 
+    fun playYouTubeId(videoId: String) {
+        openUrl("https://m.youtube.com/watch?v=$videoId", sideBySide = false)
+    }
+
     fun hide() {
         panel.visible = false
+        onLayoutChanged?.invoke()
     }
 
     fun toggleVisibility(): Boolean {
@@ -139,6 +152,8 @@ class SpatialBrowserPanel(
                 title = "Spatial Chromium (Ad-Blocked)",
                 panel = panel,
                 renderer = renderer,
+                onTheaterClick = { onToggleTheater?.invoke() },
+                onLayoutChanged = { onLayoutChanged?.invoke() },
                 onClose = { hide() }
             )
         )
@@ -191,6 +206,19 @@ class SpatialBrowserPanel(
             adBtn.text = if (adBlockEnabled) "AdBlock: ON" else "AdBlock: OFF"
         }
         navBar.addView(adBtn)
+
+        navBar.addView(SpatialUiStyle.pillButton(ctx, "External") {
+            val currentUrl = webView?.url ?: urlBar?.text?.toString().orEmpty().ifBlank { initialLoadUrl }
+            val safeUrl = if (currentUrl.startsWith("http")) currentUrl else "https://$currentUrl"
+            runCatching {
+                val intent = Intent(Intent.ACTION_VIEW, Uri.parse(safeUrl)).apply {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                context.startActivity(intent)
+            }.onFailure {
+                Toast.makeText(context, "No external browser found", Toast.LENGTH_SHORT).show()
+            }
+        })
         mainCol.addView(navBar)
 
         // Bookmarks bar
@@ -258,6 +286,7 @@ class SpatialBrowserPanel(
                     super.onPageFinished(view, url)
                     if (!url.isNullOrBlank()) {
                         urlBar?.setText(url)
+                        vrPrefs.saveLastBrowserUrl(url)
                     }
                 }
             }
@@ -349,6 +378,7 @@ class SpatialBrowserPanel(
             else -> "https://www.google.com/search?q=${Uri.encode(raw)}"
         }
         urlBar?.setText(targetUrl)
+        vrPrefs.saveLastBrowserUrl(targetUrl)
         webView?.loadUrl(targetUrl)
     }
 
@@ -390,10 +420,14 @@ class SpatialBrowserPanel(
 
         private val DEFAULT_BOOKMARKS = listOf(
             "YouTube" to "https://www.youtube.com",
+            "Wikipedia" to "https://en.wikipedia.org",
+            "Maps" to "https://www.google.com/maps",
+            "Hacker News" to "https://news.ycombinator.com",
+            "Spotify Web" to "https://open.spotify.com",
+            "TradingView" to "https://www.tradingview.com",
             "JioHotstar" to "https://www.hotstar.com",
             "Netflix" to "https://www.netflix.com",
             "Prime Video" to "https://www.primevideo.com",
-            "Wikipedia" to "https://en.wikipedia.org",
             "Google" to "https://www.google.com"
         )
 

@@ -27,6 +27,31 @@ class SpatialPanel(
     @Volatile var borderHighlight: Float = 0.0f,
     @Volatile var isTransparent: Boolean = false
 ) {
+    val defaultYawDeg: Float = yawDeg
+    val defaultPitchDeg: Float = pitchDeg
+    val defaultDistanceM: Float = distanceM
+    val defaultWidthM: Float = widthM
+    val defaultHeightM: Float = heightM
+    val defaultCurvatureDeg: Float = curvatureDeg
+    val defaultVisible: Boolean = visible
+
+    fun resizeBy(factor: Float) {
+        val f = factor.coerceIn(0.5f, 1.8f)
+        val aspect = if (heightM > 0.01f) widthM / heightM else 16f / 9f
+        val newW = (widthM * f).coerceIn(0.45f, 4.2f)
+        widthM = newW
+        heightM = (newW / aspect).coerceIn(0.24f, 2.8f)
+    }
+
+    fun resetToDefaults() {
+        yawDeg = defaultYawDeg
+        pitchDeg = defaultPitchDeg
+        distanceM = defaultDistanceM
+        widthM = defaultWidthM
+        heightM = defaultHeightM
+        curvatureDeg = defaultCurvatureDeg
+        visible = defaultVisible
+    }
     var oesTextureId: Int = 0
         private set
     var surfaceTexture: SurfaceTexture? = null

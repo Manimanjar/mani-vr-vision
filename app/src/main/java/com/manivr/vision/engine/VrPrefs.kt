@@ -3,6 +3,15 @@ package com.manivr.vision.engine
 import android.content.Context
 import android.content.SharedPreferences
 
+data class PanelLayoutState(
+    val yawDeg: Float,
+    val pitchDeg: Float,
+    val distanceM: Float,
+    val widthM: Float,
+    val heightM: Float,
+    val visible: Boolean
+)
+
 class VrPrefs(context: Context) {
 
     private val prefs: SharedPreferences =
@@ -24,7 +33,12 @@ class VrPrefs(context: Context) {
             lock120Hz = prefs.getBoolean(KEY_LOCK_120HZ, defaults.lock120Hz),
             sbsEnabled = prefs.getBoolean(KEY_SBS_ENABLED, defaults.sbsEnabled),
             passthroughDimmer = prefs.getFloat(KEY_PASSTHROUGH_DIMMER, defaults.passthroughDimmer),
-            renderScale = prefs.getFloat(KEY_RENDER_SCALE, defaults.renderScale)
+            renderScale = prefs.getFloat(KEY_RENDER_SCALE, defaults.renderScale),
+            swapHands = prefs.getBoolean(KEY_SWAP_HANDS, defaults.swapHands),
+            showHandSkeleton = prefs.getBoolean(KEY_SHOW_SKELETON, defaults.showHandSkeleton),
+            screenWarmth = prefs.getFloat(KEY_SCREEN_WARMTH, defaults.screenWarmth).coerceIn(0f, 1f),
+            screenBrightness = prefs.getFloat(KEY_SCREEN_BRIGHTNESS, defaults.screenBrightness).coerceIn(0.3f, 1.2f),
+            autoNextVideo = prefs.getBoolean(KEY_AUTO_NEXT_VIDEO, defaults.autoNextVideo)
         )
     }
 
@@ -44,8 +58,78 @@ class VrPrefs(context: Context) {
             .putBoolean(KEY_SBS_ENABLED, config.sbsEnabled)
             .putFloat(KEY_PASSTHROUGH_DIMMER, config.passthroughDimmer)
             .putFloat(KEY_RENDER_SCALE, config.renderScale)
+            .putBoolean(KEY_SWAP_HANDS, config.swapHands)
+            .putBoolean(KEY_SHOW_SKELETON, config.showHandSkeleton)
+            .putFloat(KEY_SCREEN_WARMTH, config.screenWarmth.coerceIn(0f, 1f))
+            .putFloat(KEY_SCREEN_BRIGHTNESS, config.screenBrightness.coerceIn(0.3f, 1.2f))
+            .putBoolean(KEY_AUTO_NEXT_VIDEO, config.autoNextVideo)
             .apply()
     }
+
+    fun savePanelLayouts(panels: Collection<SpatialPanel>) {
+        val editor = prefs.edit()
+        val ids = mutableSetOf<String>()
+        for (p in panels) {
+            ids.add(p.id)
+            val prefix = "$PANEL_PREFIX${p.id}_"
+            editor.putFloat("${prefix}yaw", p.yawDeg)
+            editor.putFloat("${prefix}pitch", p.pitchDeg)
+            editor.putFloat("${prefix}dist", p.distanceM)
+            editor.putFloat("${prefix}w", p.widthM)
+            editor.putFloat("${prefix}h", p.heightM)
+            editor.putBoolean("${prefix}vis", p.visible)
+        }
+        editor.putStringSet(KEY_SAVED_PANEL_IDS, ids)
+        editor.apply()
+    }
+
+    fun loadPanelLayout(panelId: String): PanelLayoutState? {
+        val prefix = "$PANEL_PREFIX${panelId}_"
+        if (!prefs.contains("${prefix}yaw")) return null
+        return PanelLayoutState(
+            yawDeg = prefs.getFloat("${prefix}yaw", 0f),
+            pitchDeg = prefs.getFloat("${prefix}pitch", 0f),
+            distanceM = prefs.getFloat("${prefix}dist", 2.4f).coerceIn(0.8f, 6.5f),
+            widthM = prefs.getFloat("${prefix}w", 1.6f).coerceIn(0.3f, 6.0f),
+            heightM = prefs.getFloat("${prefix}h", 1.0f).coerceIn(0.2f, 4.0f),
+            visible = prefs.getBoolean("${prefix}vis", false)
+        )
+    }
+
+    fun clearPanelLayouts() {
+        val editor = prefs.edit()
+        val ids = prefs.getStringSet(KEY_SAVED_PANEL_IDS, emptySet()).orEmpty()
+        for (id in ids) {
+            val prefix = "$PANEL_PREFIX${id}_"
+            editor.remove("${prefix}yaw")
+            editor.remove("${prefix}pitch")
+            editor.remove("${prefix}dist")
+            editor.remove("${prefix}w")
+            editor.remove("${prefix}h")
+            editor.remove("${prefix}vis")
+        }
+        editor.remove(KEY_SAVED_PANEL_IDS)
+        editor.apply()
+    }
+
+    fun getLastBrowserUrl(): String =
+        prefs.getString(KEY_LAST_BROWSER_URL, "https://m.youtube.com") ?: "https://m.youtube.com"
+
+    fun saveLastBrowserUrl(url: String) {
+        if (url.isNotBlank()) {
+            prefs.edit().putString(KEY_LAST_BROWSER_URL, url).apply()
+        }
+    }
+
+    fun getVideoResumePosition(uriKey: String): Long =
+        prefs.getLong(resumeKey(uriKey), 0L)
+
+    fun saveVideoResumePosition(uriKey: String, posMs: Long) {
+        prefs.edit().putLong(resumeKey(uriKey), posMs.coerceAtLeast(0L)).apply()
+    }
+
+    private fun resumeKey(uriKey: String): String =
+        "$RESUME_PREFIX${uriKey.hashCode()}_${uriKey.length}"
 
     private inline fun <reified T : Enum<T>> readEnum(key: String, fallback: T): T {
         val raw = prefs.getString(key, null) ?: return fallback
@@ -68,5 +152,14 @@ class VrPrefs(context: Context) {
         private const val KEY_SBS_ENABLED = "sbs_enabled"
         private const val KEY_PASSTHROUGH_DIMMER = "passthrough_dimmer"
         private const val KEY_RENDER_SCALE = "render_scale"
+        private const val KEY_SWAP_HANDS = "swap_hands"
+        private const val KEY_SHOW_SKELETON = "show_hand_skeleton"
+        private const val KEY_SCREEN_WARMTH = "screen_warmth"
+        private const val KEY_SCREEN_BRIGHTNESS = "screen_brightness"
+        private const val KEY_AUTO_NEXT_VIDEO = "auto_next_video"
+        private const val KEY_LAST_BROWSER_URL = "last_browser_url"
+        private const val KEY_SAVED_PANEL_IDS = "saved_panel_ids"
+        private const val PANEL_PREFIX = "panel_layout_"
+        private const val RESUME_PREFIX = "video_resume_"
     }
 }

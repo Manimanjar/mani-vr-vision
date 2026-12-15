@@ -40,38 +40,57 @@ class VoiceCommandController(
     private val mainHandler = Handler(Looper.getMainLooper())
     private var recognizer: SpeechRecognizer? = null
     private var listening = false
+    private var dictationCallback: ((String) -> Unit)? = null
+
+    fun startDictation(onResult: (String) -> Unit) {
+        mainHandler.post {
+            dictationCallback = onResult
+            if (listening) {
+                recognizer?.stopListening()
+                listening = false
+            }
+            startInternal()
+        }
+    }
 
     fun startListening() {
         mainHandler.post {
-            if (ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO)
-                != PackageManager.PERMISSION_GRANTED
-            ) {
-                onStatus("Mic permission needed")
-                return@post
-            }
-            if (!SpeechRecognizer.isRecognitionAvailable(context)) {
-                onStatus("Speech recognition unavailable")
-                return@post
-            }
-            if (listening) {
-                stopListening()
-                return@post
-            }
-
-            ensureRecognizer()
-            val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
-                putExtra(
-                    RecognizerIntent.EXTRA_LANGUAGE_MODEL,
-                    RecognizerIntent.LANGUAGE_MODEL_FREE_FORM
-                )
-                putExtra(RecognizerIntent.EXTRA_LANGUAGE, Locale.getDefault())
-                putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, true)
-                putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 3)
-            }
-            listening = true
-            onStatus("Listening...")
-            recognizer?.startListening(intent)
+            dictationCallback = null
+            startInternal()
         }
+    }
+
+    private fun startInternal() {
+        if (ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO)
+            != PackageManager.PERMISSION_GRANTED
+        ) {
+            onStatus("Mic permission needed")
+            dictationCallback = null
+            return
+        }
+        if (!SpeechRecognizer.isRecognitionAvailable(context)) {
+            onStatus("Speech recognition unavailable")
+            dictationCallback = null
+            return
+        }
+        if (listening) {
+            stopListening()
+            return
+        }
+
+        ensureRecognizer()
+        val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+            putExtra(
+                RecognizerIntent.EXTRA_LANGUAGE_MODEL,
+                RecognizerIntent.LANGUAGE_MODEL_FREE_FORM
+            )
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE, Locale.getDefault())
+            putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, true)
+            putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 3)
+        }
+        listening = true
+        onStatus(if (dictationCallback != null) "Dictating..." else "Listening...")
+        recognizer?.startListening(intent)
     }
 
     fun stopListening() {
@@ -103,6 +122,7 @@ class VoiceCommandController(
 
                 override fun onError(error: Int) {
                     listening = false
+                    dictationCallback = null
                     onStatus("Voice idle")
                 }
 
@@ -111,6 +131,18 @@ class VoiceCommandController(
                     val matches = results
                         ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
                         .orEmpty()
+                    val dictCb = dictationCallback
+                    dictationCallback = null
+                    if (dictCb != null) {
+                        val spoken = matches.firstOrNull().orEmpty().trim()
+                        if (spoken.isNotEmpty()) {
+                            onStatus("Dictated: $spoken")
+                            dictCb(spoken)
+                        } else {
+                            onStatus("No speech recognized")
+                        }
+                        return
+                    }
                     val matchedAction = matches.firstNotNullOfOrNull { parsePhrase(it) }
                     if (matchedAction != null) {
                         onStatus("Voice: ${matches.firstOrNull()}")

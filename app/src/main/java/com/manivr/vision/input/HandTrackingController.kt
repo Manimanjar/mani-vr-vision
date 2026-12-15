@@ -45,7 +45,8 @@ class HandTrackingController(
     private val isVideoPlaying: () -> Boolean,
     private val onPointerUpdate: (yawOffsetDeg: Float, pitchOffsetDeg: Float, pinching: Boolean, handDetected: Boolean) -> Unit,
     private val onTwoHandScale: (scaleDelta: Float) -> Unit,
-    private val onOpenPalmDockToggle: () -> Unit,
+    private val onOpenPalmRing: (palmWorldX: Float, palmWorldY: Float, palmWorldZ: Float) -> Unit,
+    private val onFistClose: () -> Unit,
     private val onHudState: (handCount: Int, fps: Int, status: String) -> Unit
 ) {
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -87,8 +88,14 @@ class HandTrackingController(
     private var isPinching = false
     private var prevTwoHandDist = -1f
     private var openPalmStartMs = 0L
-    private var openPalmCooldownUntilMs = 0L
+    private var openPalmAnchorX = -1f
+    private var openPalmAnchorY = -1f
+    private var fistStartMs = 0L
+    private var fistCooldownUntilMs = 0L
     private var lastGestureTimeMs = System.currentTimeMillis()
+    private val palmWorldScratch = FloatArray(3)
+    @Volatile
+    private var cameraPreviewBound = false
 
     private val sleepCheckRunnable = object : Runnable {
         override fun run() {
@@ -164,6 +171,14 @@ class HandTrackingController(
                 passthroughController.resume()
             }
             updateHud(0, 0, "Off")
+        }
+    }
+
+    fun onEnvironmentModeChanged() {
+        if (!isEnabled || isSleeping) return
+        val needsPreview = renderer.config.environmentMode == EnvironmentMode.PASSTHROUGH
+        if (needsPreview != cameraPreviewBound) {
+            mainHandler.post { bindCameraX() }
         }
     }
 
@@ -263,9 +278,11 @@ class HandTrackingController(
                         req.provideSurface(surf, mlExecutor) { surf.release() }
                     }
                     renderer.isCameraXPassthroughActive = true
+                    cameraPreviewBound = true
                     provider.bindToLifecycle(lifecycleOwner, selector, preview, analysis)
                 } else {
                     renderer.isCameraXPassthroughActive = false
+                    cameraPreviewBound = false
                     provider.bindToLifecycle(lifecycleOwner, selector, analysis)
                 }
 
@@ -416,6 +433,8 @@ class HandTrackingController(
             onPointerUpdate(0f, 0f, false, false)
             prevTwoHandDist = -1f
             openPalmStartMs = 0L
+            openPalmAnchorX = -1f
+            fistStartMs = 0L
             renderer.showHandRay = false
             renderer.clearHandSkeleton()
             updateHud(0, currentFps, "Ready")
@@ -424,12 +443,18 @@ class HandTrackingController(
 
         lastGestureTimeMs = now
         renderer.showHandRay = true
+        renderer.radialAppRing.notifyHandPresent()
+
+        val swapHands = renderer.config.swapHands
+        val primaryIdx = if (swapHands && hands.size >= 2) 1 else 0
+        val secondaryIdx = if (primaryIdx == 0) 1 else 0
 
         // Copy up to 2 hands into OpenGL skeleton buffers
         var isRight0 = true
         var isRight1 = false
         for (i in 0 until minOf(hands.size, 2)) {
-            val lmList = hands[i]
+            val srcIdx = if (i == 0) primaryIdx else secondaryIdx
+            val lmList = hands[srcIdx]
             val dst = if (i == 0) jointsScratch0 else jointsScratch1
             for (j in 0 until 21) {
                 val lm = lmList[j]
@@ -437,8 +462,9 @@ class HandTrackingController(
                 dst[j * 3 + 1] = lm.y()
                 dst[j * 3 + 2] = lm.z()
             }
-            val label = handedness.getOrNull(i)?.firstOrNull()?.categoryName() ?: "Right"
-            val right = label.equals("Right", ignoreCase = true)
+            val label = handedness.getOrNull(srcIdx)?.firstOrNull()?.categoryName() ?: "Right"
+            var right = label.equals("Right", ignoreCase = true)
+            if (swapHands) right = !right
             if (i == 0) isRight0 = right else isRight1 = right
         }
         renderer.updateHandSkeleton(
@@ -451,7 +477,7 @@ class HandTrackingController(
         updateHud(hands.size, currentFps, "Ready")
 
         // Pinch normalized by palm size (wrist #0 to middle MCP #9)
-        val h0 = hands[0]
+        val h0 = hands[primaryIdx]
         val indexTip = h0[8]
         val thumbTip = h0[4]
         val palmSize = hypot(h0[0].x() - h0[9].x(), h0[0].y() - h0[9].y()).coerceAtLeast(0.04f)
@@ -470,7 +496,7 @@ class HandTrackingController(
 
         // Two-hand pinch pull/push resize
         if (hands.size >= 2) {
-            val h1 = hands[1]
+            val h1 = hands[secondaryIdx]
             val palm1 = hypot(h1[0].x() - h1[9].x(), h1[0].y() - h1[9].y()).coerceAtLeast(0.04f)
             val ratio1 = hypot(h1[8].x() - h1[4].x(), h1[8].y() - h1[4].y()) / palm1
             if (isPinching && ratio1 < PINCH_RATIO_RELEASE) {
@@ -489,23 +515,61 @@ class HandTrackingController(
             prevTwoHandDist = -1f
         }
 
-        // Open palm held 0.5s -> summon/toggle Spatial Dock
-        val isOpenPalm = !isPinching &&
-            h0[8].y() < h0[6].y() &&
-            h0[12].y() < h0[10].y() &&
-            h0[16].y() < h0[14].y() &&
-            h0[20].y() < h0[18].y()
+        val wrist = h0[0]
+        fun dist(aIdx: Int, bIdx: Int): Float =
+            hypot(h0[aIdx].x() - h0[bIdx].x(), h0[aIdx].y() - h0[bIdx].y())
 
-        if (isOpenPalm && now > openPalmCooldownUntilMs) {
+        // Open palm held steady 0.45s -> summon & smoothly track Radial App Ring
+        val isOpenPalm = !isPinching &&
+            dist(8, 0) > dist(6, 0) * 1.15f &&
+            dist(12, 0) > dist(10, 0) * 1.15f &&
+            dist(16, 0) > dist(14, 0) * 1.15f &&
+            dist(20, 0) > dist(18, 0) * 1.15f
+
+        val palmX = h0[9].x()
+        val palmY = h0[9].y()
+        if (isOpenPalm) {
             if (openPalmStartMs == 0L) {
                 openPalmStartMs = now
-            } else if (now - openPalmStartMs >= OPEN_PALM_HOLD_MS) {
-                openPalmStartMs = 0L
-                openPalmCooldownUntilMs = now + 1500L
-                mainHandler.post { onOpenPalmDockToggle() }
+                openPalmAnchorX = palmX
+                openPalmAnchorY = palmY
+            } else {
+                val move = hypot(palmX - openPalmAnchorX, palmY - openPalmAnchorY)
+                if (move > 0.06f && !renderer.radialAppRing.visible) {
+                    // Reset steady timer if palm moved significantly before summoning
+                    openPalmStartMs = now
+                    openPalmAnchorX = palmX
+                    openPalmAnchorY = palmY
+                } else if (now - openPalmStartMs >= OPEN_PALM_HOLD_MS) {
+                    renderer.normalizedHandToWorldPoint(palmX, palmY, h0[9].z(), palmWorldScratch)
+                    onOpenPalmRing(palmWorldScratch[0], palmWorldScratch[1], palmWorldScratch[2])
+                }
             }
         } else {
             openPalmStartMs = 0L
+            openPalmAnchorX = -1f
+        }
+
+        // Fist Gesture: closing all 4 fingers for 0.25s closes Radial Ring and Spatial Dock
+        val isFist = dist(8, 0) < dist(6, 0) * 1.06f &&
+            dist(12, 0) < dist(10, 0) * 1.06f &&
+            dist(16, 0) < dist(14, 0) * 1.06f &&
+            dist(20, 0) < dist(18, 0) * 1.06f &&
+            dist(8, 5) < palmSize * 0.72f &&
+            dist(12, 9) < palmSize * 0.72f &&
+            dist(16, 13) < palmSize * 0.72f &&
+            dist(20, 17) < palmSize * 0.72f
+
+        if (isFist && now > fistCooldownUntilMs) {
+            if (fistStartMs == 0L) {
+                fistStartMs = now
+            } else if (now - fistStartMs >= FIST_HOLD_MS) {
+                fistStartMs = 0L
+                fistCooldownUntilMs = now + 1200L
+                mainHandler.post { onFistClose() }
+            }
+        } else {
+            fistStartMs = 0L
         }
     }
 
@@ -513,7 +577,8 @@ class HandTrackingController(
         private const val MODEL_ASSET_PATH = "hand_landmarker.task"
         private const val PINCH_RATIO_ENGAGE = 0.42f
         private const val PINCH_RATIO_RELEASE = 0.55f
-        private const val OPEN_PALM_HOLD_MS = 500L
+        private const val OPEN_PALM_HOLD_MS = 450L
+        private const val FIST_HOLD_MS = 250L
         private const val AUTO_SLEEP_IDLE_MS = 6000L
     }
 }

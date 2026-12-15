@@ -268,6 +268,8 @@ void main() {
         val uAspect = GLES30.glGetUniformLocation(program, "uAspect")
         val uIsSbs = GLES30.glGetUniformLocation(program, "uIsSbs")
         val uChromaticAberration = GLES30.glGetUniformLocation(program, "uChromaticAberration")
+        val uWarmth = GLES30.glGetUniformLocation(program, "uWarmth")
+        val uBrightness = GLES30.glGetUniformLocation(program, "uBrightness")
 
         fun release() = GLES30.glDeleteProgram(program)
 
@@ -292,6 +294,8 @@ uniform float uIpdShift;
 uniform float uAspect;
 uniform int uIsSbs;
 uniform vec3 uChromaticAberration;
+uniform float uWarmth;
+uniform float uBrightness;
 out vec4 fragColor;
 
 vec2 distortUv(vec2 centered, float r2, float caFactor) {
@@ -299,9 +303,15 @@ vec2 distortUv(vec2 centered, float r2, float caFactor) {
     return vec2(0.5 + uIpdShift, 0.5) + centered * factor;
 }
 
+vec3 applyEyeComfort(vec3 col) {
+    vec3 warmTint = mix(vec3(1.0, 1.0, 1.0), vec3(1.0, 0.78, 0.52), clamp(uWarmth, 0.0, 1.0));
+    return clamp(col * warmTint * clamp(uBrightness, 0.3, 1.2), 0.0, 1.0);
+}
+
 void main() {
     if (uIsSbs == 0) {
-        fragColor = texture(uTexture, vTexCoord);
+        vec4 mono = texture(uTexture, vTexCoord);
+        fragColor = vec4(applyEyeComfort(mono.rgb), mono.a);
         return;
     }
 
@@ -324,7 +334,7 @@ void main() {
     float b = (uvB.x >= 0.0 && uvB.x <= 1.0 && uvB.y >= 0.0 && uvB.y <= 1.0)
         ? texture(uTexture, uvB).b : 0.0;
 
-    fragColor = vec4(r, g, b, 1.0);
+    fragColor = vec4(applyEyeComfort(vec3(r, g, b)), 1.0);
 }
 """
         }
@@ -420,6 +430,107 @@ void main() {
     } else {
         fragColor = uColor;
     }
+}
+"""
+        }
+    }
+
+    class RadialRingShader {
+        val program = linkProgram(VERTEX_SRC, FRAGMENT_SRC)
+        val uMvpMatrix = GLES30.glGetUniformLocation(program, "uMvpMatrix")
+        val uTexture = GLES30.glGetUniformLocation(program, "uTexture")
+        val uHoveredIndex = GLES30.glGetUniformLocation(program, "uHoveredIndex")
+        val uItemCount = GLES30.glGetUniformLocation(program, "uItemCount")
+        val uDwellProgress = GLES30.glGetUniformLocation(program, "uDwellProgress")
+        val uAlpha = GLES30.glGetUniformLocation(program, "uAlpha")
+
+        fun release() = GLES30.glDeleteProgram(program)
+
+        companion object {
+            private const val VERTEX_SRC = """#version 300 es
+layout(location = 0) in vec3 aPosition;
+layout(location = 1) in vec2 aTexCoord;
+uniform mat4 uMvpMatrix;
+out vec2 vUv;
+void main() {
+    gl_Position = uMvpMatrix * vec4(aPosition, 1.0);
+    vUv = aTexCoord;
+}
+"""
+            private const val FRAGMENT_SRC = """#version 300 es
+precision mediump float;
+in vec2 vUv;
+uniform sampler2D uTexture;
+uniform int uHoveredIndex;
+uniform int uItemCount;
+uniform float uDwellProgress;
+uniform float uAlpha;
+out vec4 fragColor;
+
+void main() {
+    vec2 p = vUv * 2.0 - 1.0;
+    float r = length(p);
+    if (r > 0.99) discard;
+
+    vec4 tex = texture(uTexture, vec2(vUv.x, 1.0 - vUv.y));
+    vec3 col = tex.rgb;
+    float alpha = tex.a * uAlpha;
+
+    // Highlight hovered center close (-1) or outer sector (0..uItemCount-1)
+    if (uHoveredIndex == -1 && r < 0.25) {
+        col = mix(col, vec3(1.0, 0.35, 0.42), 0.35);
+        alpha = max(alpha, 0.85 * uAlpha);
+    } else if (uHoveredIndex >= 0 && r >= 0.26 && r <= 0.96) {
+        float ang = atan(p.y, p.x); // -PI..PI, 0 on +X
+        if (ang < 0.0) ang += 6.2831853;
+        float sectorSpan = 6.2831853 / float(max(uItemCount, 1));
+        int sector = int(floor(ang / sectorSpan));
+        if (sector == uHoveredIndex) {
+            col = mix(col, vec3(0.32, 0.88, 1.0), 0.32);
+            if (uDwellProgress > 0.01 && r > 0.91) {
+                float localFrac = (ang - float(sector) * sectorSpan) / sectorSpan;
+                if (localFrac <= uDwellProgress) {
+                    col = vec3(0.35, 0.96, 1.0);
+                    alpha = 0.98 * uAlpha;
+                }
+            }
+        }
+    }
+
+    if (alpha < 0.02) discard;
+    fragColor = vec4(col, alpha);
+}
+"""
+        }
+    }
+
+    class SpatialToyShader {
+        val program = linkProgram(VERTEX_SRC, FRAGMENT_SRC)
+        val uMvpMatrix = GLES30.glGetUniformLocation(program, "uMvpMatrix")
+        val uColor = GLES30.glGetUniformLocation(program, "uColor")
+        val uTime = GLES30.glGetUniformLocation(program, "uTime")
+
+        fun release() = GLES30.glDeleteProgram(program)
+
+        companion object {
+            private const val VERTEX_SRC = """#version 300 es
+layout(location = 0) in vec3 aPosition;
+uniform mat4 uMvpMatrix;
+out vec3 vLocalPos;
+void main() {
+    gl_Position = uMvpMatrix * vec4(aPosition, 1.0);
+    vLocalPos = aPosition;
+}
+"""
+            private const val FRAGMENT_SRC = """#version 300 es
+precision mediump float;
+in vec3 vLocalPos;
+uniform vec4 uColor;
+uniform float uTime;
+out vec4 fragColor;
+void main() {
+    float shimmer = 0.82 + 0.18 * sin(uTime * 3.0 + vLocalPos.x * 8.0 + vLocalPos.y * 8.0);
+    fragColor = vec4(uColor.rgb * shimmer, uColor.a);
 }
 """
         }

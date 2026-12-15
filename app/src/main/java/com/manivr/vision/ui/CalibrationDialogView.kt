@@ -3,8 +3,10 @@ package com.manivr.vision.ui
 import android.content.Context
 import android.graphics.Color
 import android.graphics.drawable.GradientDrawable
+import android.media.AudioAttributes
+import android.media.AudioFormat
+import android.media.AudioTrack
 import android.view.Gravity
-import android.view.View
 import android.widget.Button
 import android.widget.LinearLayout
 import android.widget.ScrollView
@@ -16,7 +18,9 @@ import com.manivr.vision.engine.SpatialRenderer
 import com.manivr.vision.engine.SpatialSnapper
 import com.manivr.vision.engine.VrConfig
 import com.manivr.vision.engine.VrPrefs
+import kotlin.math.PI
 import kotlin.math.roundToInt
+import kotlin.math.sin
 
 object SpatialUiStyle {
 
@@ -44,7 +48,7 @@ object SpatialUiStyle {
             setColor(if (accent) Color.rgb(30, 118, 210) else Color.rgb(34, 43, 64))
             cornerRadius = 14f
         }
-        setPadding(18, 10, 18, 10)
+        setPadding(16, 10, 16, 10)
         minHeight = 0
         minimumHeight = 0
         minWidth = 0
@@ -52,7 +56,7 @@ object SpatialUiStyle {
         layoutParams = LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.WRAP_CONTENT,
             LinearLayout.LayoutParams.WRAP_CONTENT
-        ).apply { setMargins(5, 3, 5, 3) }
+        ).apply { setMargins(4, 3, 4, 3) }
         setOnClickListener { onClick() }
     }
 
@@ -75,6 +79,8 @@ object SpatialUiStyle {
         panel: SpatialPanel,
         renderer: SpatialRenderer,
         onGrabToggled: ((Boolean) -> Unit)? = null,
+        onTheaterClick: (() -> Unit)? = null,
+        onLayoutChanged: (() -> Unit)? = null,
         onClose: () -> Unit
     ): LinearLayout {
         var grabbing = false
@@ -82,15 +88,21 @@ object SpatialUiStyle {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             setBackgroundColor(Color.rgb(19, 26, 42))
-            setPadding(12, 6, 12, 6)
+            setPadding(10, 6, 10, 6)
 
             val titleTv = TextView(ctx).apply {
                 text = title
-                textSize = 14f
+                textSize = 13f
                 setTextColor(Color.WHITE)
                 layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
             }
             addView(titleTv)
+
+            if (onTheaterClick != null) {
+                addView(pillButton(ctx, "Theater", accent = true) {
+                    onTheaterClick()
+                })
+            }
 
             lateinit var grabBtn: Button
             grabBtn = pillButton(ctx, "Grab") {
@@ -98,31 +110,46 @@ object SpatialUiStyle {
                 renderer.grabbedPanel = if (grabbing) panel else null
                 grabBtn.text = if (grabbing) "Drop" else "Grab"
                 onGrabToggled?.invoke(grabbing)
+                if (!grabbing) onLayoutChanged?.invoke()
             }
             addView(grabBtn)
 
+            addView(pillButton(ctx, "−") {
+                panel.resizeBy(0.88f)
+                onLayoutChanged?.invoke()
+            })
+            addView(pillButton(ctx, "+") {
+                panel.resizeBy(1.14f)
+                onLayoutChanged?.invoke()
+            })
             addView(pillButton(ctx, "Closer") {
                 panel.distanceM = (panel.distanceM - 0.35f).coerceIn(1.1f, 6.0f)
+                onLayoutChanged?.invoke()
             })
             addView(pillButton(ctx, "Farther") {
                 panel.distanceM = (panel.distanceM + 0.35f).coerceIn(1.1f, 6.0f)
+                onLayoutChanged?.invoke()
             })
             addView(pillButton(ctx, "Snap L") {
                 renderer.getPrimaryPanel()?.let {
                     SpatialSnapper.snapSecondaryPanel(it, panel, SpatialSnapper.SnapSide.LEFT)
                 }
+                onLayoutChanged?.invoke()
             })
             addView(pillButton(ctx, "Center") {
                 panel.yawDeg = 0f
                 panel.pitchDeg = 0f
+                onLayoutChanged?.invoke()
             })
             addView(pillButton(ctx, "Snap R") {
                 renderer.getPrimaryPanel()?.let {
                     SpatialSnapper.snapSecondaryPanel(it, panel, SpatialSnapper.SnapSide.RIGHT)
                 }
+                onLayoutChanged?.invoke()
             })
-            addView(pillButton(ctx, "Close", accent = false) {
+            addView(pillButton(ctx, "✕", accent = false) {
                 panel.visible = false
+                onLayoutChanged?.invoke()
                 onClose()
             })
         }
@@ -134,6 +161,10 @@ class CalibrationDialogView(
     panel: SpatialPanel,
     private val renderer: SpatialRenderer,
     private val vrPrefs: VrPrefs,
+    private val onBringAllHere: () -> Unit,
+    private val onResetLayout: () -> Unit,
+    private val onLayoutChanged: () -> Unit,
+    private val onStatusToast: (String) -> Unit,
     onClose: () -> Unit
 ) : LinearLayout(ctx) {
 
@@ -143,7 +174,11 @@ class CalibrationDialogView(
     private lateinit var k1Val: TextView
     private lateinit var k2Val: TextView
     private lateinit var scaleVal: TextView
+    private lateinit var warmthVal: TextView
+    private lateinit var brightVal: TextView
     private lateinit var sbsBtn: Button
+    private lateinit var swapHandsBtn: Button
+    private lateinit var skeletonBtn: Button
 
     private lateinit var ipdSeek: SeekBar
     private lateinit var k1Seek: SeekBar
@@ -157,9 +192,10 @@ class CalibrationDialogView(
         addView(
             SpatialUiStyle.buildWindowManipulationBar(
                 ctx = ctx,
-                title = "Lens & Optics Calibration",
+                title = "Settings, Optics & Comfort",
                 panel = panel,
                 renderer = renderer,
+                onLayoutChanged = onLayoutChanged,
                 onClose = onClose
             )
         )
@@ -194,6 +230,54 @@ class CalibrationDialogView(
         }
         presetRow.addView(sbsBtn)
         body.addView(presetRow)
+
+        body.addView(SpatialUiStyle.sectionTitle(ctx, "AMOLED Eye-Comfort & Brightness"))
+
+        val warmthRow = addSliderRow(ctx, body, "Warm Night Filter (Blue-Light)", 100, (config.screenWarmth * 100f).roundToInt()) { p ->
+            val v = p / 100f
+            warmthVal.text = "$p%"
+            updateOptics(config.copy(screenWarmth = v))
+        }
+        warmthVal = warmthRow.first
+        warmthVal.text = "${(config.screenWarmth * 100f).roundToInt()}%"
+
+        val brightRow = addSliderRow(ctx, body, "Display Brightness (30–120%)", 90, ((config.screenBrightness - 0.3f) * 100f).roundToInt()) { p ->
+            val v = (0.3f + p * 0.01f).coerceIn(0.3f, 1.2f)
+            brightVal.text = "${(v * 100f).roundToInt()}%"
+            updateOptics(config.copy(screenBrightness = v))
+        }
+        brightVal = brightRow.first
+        brightVal.text = "${(config.screenBrightness * 100f).roundToInt()}%"
+
+        body.addView(SpatialUiStyle.sectionTitle(ctx, "Hands, Audio & Spatial Layout"))
+        val controlsRow = LinearLayout(ctx).apply { orientation = HORIZONTAL }
+        swapHandsBtn = SpatialUiStyle.pillButton(ctx, "Swap L/R Hand: ${if (config.swapHands) "ON" else "OFF"}") {
+            val nextVal = !renderer.config.swapHands
+            updateOptics(renderer.config.copy(swapHands = nextVal))
+            swapHandsBtn.text = "Swap L/R Hand: ${if (nextVal) "ON" else "OFF"}"
+        }
+        controlsRow.addView(swapHandsBtn)
+
+        skeletonBtn = SpatialUiStyle.pillButton(ctx, "Hand Skeleton: ${if (config.showHandSkeleton) "ON" else "OFF"}") {
+            val nextVal = !renderer.config.showHandSkeleton
+            updateOptics(renderer.config.copy(showHandSkeleton = nextVal))
+            skeletonBtn.text = "Hand Skeleton: ${if (nextVal) "ON" else "OFF"}"
+        }
+        controlsRow.addView(skeletonBtn)
+
+        controlsRow.addView(SpatialUiStyle.pillButton(ctx, "Sound Test", accent = true) {
+            playSoundTest660Hz()
+            onStatusToast("Playing 660Hz test tone...")
+        })
+        controlsRow.addView(SpatialUiStyle.pillButton(ctx, "Bring All Here") {
+            onBringAllHere()
+            onStatusToast("Brought all panels & objects here")
+        })
+        controlsRow.addView(SpatialUiStyle.pillButton(ctx, "Reset Layout") {
+            onResetLayout()
+            onStatusToast("Layout reset to defaults")
+        })
+        body.addView(controlsRow)
 
         body.addView(SpatialUiStyle.sectionTitle(ctx, "Fine Optical Tuning (Live)"))
 
@@ -235,6 +319,50 @@ class CalibrationDialogView(
 
         scroll.addView(body)
         addView(scroll)
+    }
+
+    private fun playSoundTest660Hz() {
+        Thread({
+            val sampleRate = 48000
+            val durationMs = 400
+            val numSamples = (sampleRate * durationMs) / 1000
+            val pcm = ShortArray(numSamples)
+            val fadeSamples = (sampleRate * 12) / 1000
+            val freq = 660.0
+            for (i in 0 until numSamples) {
+                val env = when {
+                    i < fadeSamples -> i.toDouble() / fadeSamples
+                    i > numSamples - fadeSamples -> (numSamples - i).toDouble() / fadeSamples
+                    else -> 1.0
+                }
+                val sample = sin(2.0 * PI * freq * i / sampleRate) * env * 0.45
+                pcm[i] = (sample * Short.MAX_VALUE).toInt().coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt()).toShort()
+            }
+            runCatching {
+                val track = AudioTrack.Builder()
+                    .setAudioAttributes(
+                        AudioAttributes.Builder()
+                            .setUsage(AudioAttributes.USAGE_MEDIA)
+                            .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                            .build()
+                    )
+                    .setAudioFormat(
+                        AudioFormat.Builder()
+                            .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                            .setSampleRate(sampleRate)
+                            .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
+                            .build()
+                    )
+                    .setBufferSizeInBytes(pcm.size * 2)
+                    .setTransferMode(AudioTrack.MODE_STATIC)
+                    .build()
+                track.write(pcm, 0, pcm.size)
+                track.play()
+                Thread.sleep(durationMs + 80L)
+                track.stop()
+                track.release()
+            }
+        }, "SoundTest660Hz").start()
     }
 
     private fun applyPreset(preset: LensPreset, ipd: Float, k1: Float, k2: Float, fov: Float) {

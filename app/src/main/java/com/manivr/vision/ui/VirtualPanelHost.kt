@@ -208,7 +208,8 @@ class VirtualPanelHost(
             listOf("1", "2", "3", "4", "5", "6", "7", "8", "9", "0", "-", "/"),
             listOf("q", "w", "e", "r", "t", "y", "u", "i", "o", "p", ":", "."),
             listOf("a", "s", "d", "f", "g", "h", "j", "k", "l", "?", "=", "&"),
-            listOf("z", "x", "c", "v", "b", "n", "m", ".com", "SPACE", "DEL", "GO", "HIDE")
+            listOf("z", "x", "c", "v", "b", "n", "m", ".com", "SPACE", "⌫"),
+            listOf("Mic", "Search / Go", "Play YT Link", "Clear", "HIDE")
         )
 
         for (rowKeys in rows) {
@@ -222,7 +223,8 @@ class VirtualPanelHost(
             for (key in rowKeys) {
                 val weight = when (key) {
                     "SPACE" -> 2.2f
-                    "GO", "DEL", "HIDE", ".com" -> 1.4f
+                    "Search / Go", "Play YT Link" -> 1.8f
+                    "Mic", "Clear", "HIDE", ".com", "⌫" -> 1.25f
                     else -> 1f
                 }
                 val btn = Button(ctx).apply {
@@ -232,8 +234,10 @@ class VirtualPanelHost(
                     setTextColor(Color.WHITE)
                     setBackgroundColor(
                         when (key) {
-                            "GO" -> Color.rgb(34, 128, 220)
-                            "DEL" -> Color.rgb(140, 48, 56)
+                            "Search / Go" -> Color.rgb(34, 128, 220)
+                            "Play YT Link" -> Color.rgb(184, 34, 46)
+                            "Mic" -> Color.rgb(26, 138, 126)
+                            "Clear", "⌫" -> Color.rgb(140, 48, 56)
                             "HIDE" -> Color.rgb(60, 68, 84)
                             else -> Color.rgb(36, 44, 62)
                         }
@@ -261,7 +265,12 @@ class VirtualPanelHost(
         val target = activeInputTarget
         when (key) {
             "HIDE" -> hideSoftKeyboard()
-            "GO" -> {
+            "Mic" -> {
+                globalMicDictationHandler?.invoke { spoken ->
+                    runOnMain { insertText(spoken) }
+                }
+            }
+            "Search / Go" -> {
                 val text = target?.text?.toString().orEmpty()
                 onKeyboardSubmit?.invoke(text)
                 if (target == null) {
@@ -270,11 +279,31 @@ class VirtualPanelHost(
                 }
                 hideSoftKeyboard()
             }
-            "DEL" -> {
+            "Play YT Link" -> {
+                val raw = target?.text?.toString().orEmpty().trim()
+                val ytId = extractYouTubeVideoId(raw)
+                if (ytId != null) {
+                    globalPlayYouTubeIdHandler?.invoke(ytId)
+                    hideSoftKeyboard()
+                } else if (raw.isNotEmpty()) {
+                    onKeyboardSubmit?.invoke(raw)
+                    hideSoftKeyboard()
+                }
+            }
+            "Clear" -> {
                 if (target != null) {
-                    val len = target.text?.length ?: 0
-                    if (len > 0) {
-                        target.text?.delete(len - 1, len)
+                    target.setText("")
+                }
+            }
+            "⌫" -> {
+                if (target != null) {
+                    val text = target.text
+                    val pos = target.selectionStart.coerceIn(0, text?.length ?: 0)
+                    if (pos > 0) {
+                        text?.delete(pos - 1, pos)
+                    } else if ((text?.length ?: 0) > 0) {
+                        val len = text!!.length
+                        text.delete(len - 1, len)
                     }
                 } else {
                     presentation?.dispatchKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_DEL))
@@ -289,7 +318,8 @@ class VirtualPanelHost(
     private fun insertText(txt: String) {
         val target = activeInputTarget
         if (target != null) {
-            val pos = target.selectionStart.coerceAtLeast(0)
+            val len = target.text?.length ?: 0
+            val pos = target.selectionStart.let { if (it in 0..len) it else len }
             target.text?.insert(pos, txt)
         } else {
             val events = android.view.KeyCharacterMap.load(android.view.KeyCharacterMap.VIRTUAL_KEYBOARD)
@@ -303,6 +333,24 @@ class VirtualPanelHost(
             block()
         } else {
             mainHandler.post(block)
+        }
+    }
+
+    companion object {
+        var globalMicDictationHandler: (((String) -> Unit) -> Unit)? = null
+        var globalPlayYouTubeIdHandler: ((String) -> Unit)? = null
+
+        private val YT_URL_REGEX = Regex(
+            """(?:youtube\.com/(?:watch\?(?:.*&)?v=|shorts/|live/|embed/)|youtu\.be/)([A-Za-z0-9_-]{11})"""
+        )
+        private val YT_RAW_ID_REGEX = Regex("""^[A-Za-z0-9_-]{11}$""")
+
+        fun extractYouTubeVideoId(input: String): String? {
+            val trimmed = input.trim()
+            if (trimmed.isEmpty()) return null
+            YT_URL_REGEX.find(trimmed)?.groupValues?.getOrNull(1)?.let { return it }
+            if (YT_RAW_ID_REGEX.matches(trimmed)) return trimmed
+            return null
         }
     }
 }

@@ -15,8 +15,11 @@ import com.manivr.vision.engine.OrientationTracker
 import com.manivr.vision.engine.SpatialPanel
 import com.manivr.vision.engine.SpatialRenderer
 import com.manivr.vision.engine.VrPrefs
+import com.manivr.vision.ui.RadialAppRing
 import com.manivr.vision.ui.SpatialDockPanel
 import kotlin.math.abs
+import kotlin.math.asin
+import kotlin.math.atan2
 
 class HybridInputManager(
     private val renderer: SpatialRenderer,
@@ -26,6 +29,8 @@ class HybridInputManager(
     private val browserPanel: SpatialBrowserPanel,
     private val dockPanel: SpatialDockPanel,
     private val shizukuAppRunner: ShizukuAppRunner,
+    private val onRingAction: (RadialAppRing.RingAction) -> Unit,
+    private val onLayoutChanged: () -> Unit,
     private val onShowToast: (String) -> Unit
 ) {
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -61,13 +66,31 @@ class HybridInputManager(
     private val handRotMatrix = FloatArray(16)
     private val handHitUv = FloatArray(2)
 
+    private data class SavedPanelPose(
+        val yawDeg: Float,
+        val pitchDeg: Float,
+        val distanceM: Float
+    )
+
     private var activePinchPanelId: String? = null
+    private var pinchStartU: Float = 0f
+    private var pinchStartV: Float = 0f
+    private var pinchMoved: Boolean = false
+    private var pinchDownMs: Long = 0L
+    private var lastQuickTapPanelId: String? = null
+    private var lastQuickTapMs: Long = 0L
+    private val savedFocusPoses = HashMap<String, SavedPanelPose>()
+
     private var wasPinching: Boolean = false
     private var handActive: Boolean = false
     private var handDwellPanelId: String? = null
     private var handDwellStartMs: Long = 0L
     private var handDwellTriggered: Boolean = false
+    private var ringDwellIndex: Int = RadialAppRing.HOVER_NONE
+    private var ringDwellStartMs: Long = 0L
+    private var ringDwellTriggered: Boolean = false
     private var volumeDownDownTimeMs: Long = 0L
+    private var lastVolDownPressMs: Long = 0L
     private var volumeDownLongHandled: Boolean = false
 
     // Dwell tracking
@@ -102,8 +125,12 @@ class HybridInputManager(
         if (!handDetected) {
             renderer.cursorYawOffsetDeg = 0f
             renderer.cursorPitchOffsetDeg = 0f
+            renderer.radialAppRing.hoveredIndex = RadialAppRing.HOVER_NONE
+            renderer.radialAppRing.dwellProgress = 0f
             handDwellPanelId = null
             handDwellTriggered = false
+            ringDwellIndex = RadialAppRing.HOVER_NONE
+            ringDwellTriggered = false
             if (wasPinching) {
                 val target = activePinchPanelId?.let { renderer.getPanel(it) }
                 if (target != null) {
@@ -120,36 +147,108 @@ class HybridInputManager(
         renderer.cursorPitchOffsetDeg = pitchOffsetDeg.coerceIn(-25f, 25f)
 
         val handDir = getHandPointerDir3()
-        val panel = renderer.raycastClosestPanel(rayOrigin, handDir, handHitUv, includePrimary = isPrimaryInteractive)
+        val now = System.currentTimeMillis()
+
+        // 1. Check Palm-Anchored Radial App Ring first when visible
+        if (renderer.radialAppRing.visible) {
+            val ringHover = renderer.radialAppRing.intersectRay(handDir)
+            renderer.radialAppRing.hoveredIndex = ringHover
+            if (ringHover != RadialAppRing.HOVER_NONE) {
+                handDwellPanelId = null
+                renderer.gazeDwellProgress = 0f
+                if (pinching && !wasPinching) {
+                    ringDwellIndex = RadialAppRing.HOVER_NONE
+                    renderer.radialAppRing.dwellProgress = 0f
+                    pinchDownMs = now
+                } else if (!pinching && wasPinching && now - pinchDownMs < 600L) {
+                    triggerRingItem(ringHover)
+                } else if (!pinching) {
+                    if (ringHover != ringDwellIndex) {
+                        ringDwellIndex = ringHover
+                        ringDwellStartMs = now
+                        ringDwellTriggered = false
+                        renderer.radialAppRing.dwellProgress = 0f
+                    } else if (!ringDwellTriggered) {
+                        val prog = ((now - ringDwellStartMs).toFloat() / handDwellDurationMs).coerceIn(0f, 1f)
+                        renderer.radialAppRing.dwellProgress = prog
+                        if (prog >= 1f) {
+                            ringDwellTriggered = true
+                            renderer.radialAppRing.dwellProgress = 0f
+                            triggerRingItem(ringHover)
+                        }
+                    }
+                }
+                wasPinching = pinching
+                return
+            } else {
+                ringDwellIndex = RadialAppRing.HOVER_NONE
+                ringDwellTriggered = false
+                renderer.radialAppRing.dwellProgress = 0f
+            }
+        }
+
+        val secondaryOrInteractiveHit = renderer.raycastClosestPanel(
+            rayOrigin, handDir, handHitUv, includePrimary = isPrimaryInteractive
+        )
+        val primaryCinemaHit = if (secondaryOrInteractiveHit == null && !isPrimaryInteractive && cinemaManager.isVideoActive) {
+            val primary = renderer.getPrimaryPanel()
+            if (primary != null && primary.visible && primary.intersectRay(rayOrigin, handDir, handHitUv)) primary else null
+        } else {
+            null
+        }
+        val panel = secondaryOrInteractiveHit ?: primaryCinemaHit
+
         if (pinching && !wasPinching) {
             handDwellPanelId = null
             renderer.gazeDwellProgress = 0f
             activePinchPanelId = panel?.id
-            if (panel != null) {
+            pinchDownMs = now
+            pinchMoved = false
+            pinchStartU = handHitUv[0]
+            pinchStartV = handHitUv[1]
+            if (panel != null && (panel.id != SpatialRenderer.PRIMARY_PANEL_ID || isPrimaryInteractive)) {
                 dispatchPanelTouch(panel, handHitUv[0], handHitUv[1], MotionEvent.ACTION_DOWN)
+            } else if (panel == null) {
+                renderer.sandboxManager.onPointerInteraction(handDir, isDown = true, isPressed = true, isUp = false)
+                    ?.let { mainHandler.post { onShowToast(it) } }
             }
         } else if (pinching && wasPinching) {
             val target = activePinchPanelId?.let { renderer.getPanel(it) }
             if (target != null && target.intersectRay(rayOrigin, handDir, handHitUv)) {
-                dispatchPanelTouch(target, handHitUv[0], handHitUv[1], MotionEvent.ACTION_MOVE)
+                if (abs(handHitUv[0] - pinchStartU) > 0.035f || abs(handHitUv[1] - pinchStartV) > 0.035f) {
+                    pinchMoved = true
+                }
+                if (target.id != SpatialRenderer.PRIMARY_PANEL_ID || isPrimaryInteractive) {
+                    dispatchPanelTouch(target, handHitUv[0], handHitUv[1], MotionEvent.ACTION_MOVE)
+                }
+            } else if (activePinchPanelId == null) {
+                renderer.sandboxManager.onPointerInteraction(handDir, isDown = false, isPressed = true, isUp = false)
             }
         } else if (!pinching && wasPinching) {
             val target = activePinchPanelId?.let { renderer.getPanel(it) }
+            val wasQuickTap = !pinchMoved && (now - pinchDownMs <= 420L)
             if (target != null) {
                 target.intersectRay(rayOrigin, handDir, handHitUv)
-                dispatchPanelTouch(target, handHitUv[0], handHitUv[1], MotionEvent.ACTION_UP)
+                if (target.id != SpatialRenderer.PRIMARY_PANEL_ID || isPrimaryInteractive) {
+                    dispatchPanelTouch(target, handHitUv[0], handHitUv[1], MotionEvent.ACTION_UP)
+                }
+                if (wasQuickTap) {
+                    mainHandler.post { handleQuickTapOnPanel(target) }
+                }
+            } else {
+                renderer.sandboxManager.onPointerInteraction(handDir, isDown = false, isPressed = false, isUp = true)
             }
             activePinchPanelId = null
         } else if (!pinching) {
             // Point-and-Dwell (0.6s radial progress ring on cursor to click)
-            if (panel == null) {
+            val dwellPanel = secondaryOrInteractiveHit
+            if (dwellPanel == null) {
                 handDwellPanelId = null
                 handDwellTriggered = false
                 renderer.gazeDwellProgress = 0f
             } else {
-                val now = System.currentTimeMillis()
-                if (panel.id != handDwellPanelId) {
-                    handDwellPanelId = panel.id
+                if (dwellPanel.id != handDwellPanelId) {
+                    handDwellPanelId = dwellPanel.id
                     handDwellStartMs = now
                     handDwellTriggered = false
                     renderer.gazeDwellProgress = 0f
@@ -159,12 +258,69 @@ class HybridInputManager(
                     if (progress >= 1f) {
                         handDwellTriggered = true
                         renderer.gazeDwellProgress = 0f
-                        dispatchPanelTap(panel, handHitUv[0], handHitUv[1])
+                        dispatchPanelTap(dwellPanel, handHitUv[0], handHitUv[1])
                     }
                 }
             }
         }
         wasPinching = pinching
+    }
+
+    private fun triggerRingItem(hoverIdx: Int) {
+        val action = renderer.radialAppRing.actionForIndex(hoverIdx) ?: return
+        renderer.radialAppRing.hide()
+        mainHandler.post { onRingAction(action) }
+    }
+
+    fun handleQuickTapOnPanel(panel: SpatialPanel) {
+        if (panel.id == SpatialRenderer.PRIMARY_PANEL_ID && cinemaManager.isVideoActive) {
+            val playing = cinemaManager.togglePlayPause()
+            onShowToast(if (playing) "Cinema: Playing" else "Cinema: Paused")
+        }
+        val now = System.currentTimeMillis()
+        if (lastQuickTapPanelId == panel.id && now - lastQuickTapMs <= 450L) {
+            lastQuickTapPanelId = null
+            lastQuickTapMs = 0L
+            togglePanelFocus(panel)
+        } else {
+            lastQuickTapPanelId = panel.id
+            lastQuickTapMs = now
+        }
+    }
+
+    fun togglePanelFocus(panel: SpatialPanel) {
+        if (panel.id == SpatialDockPanel.DOCK_PANEL_ID || panel.id == CinemaPlayerManager.SUBTITLE_PANEL_ID) return
+        val existing = savedFocusPoses.remove(panel.id)
+        if (existing != null) {
+            panel.yawDeg = existing.yawDeg
+            panel.pitchDeg = existing.pitchDeg
+            panel.distanceM = existing.distanceM
+            if (panel.id == SpatialRenderer.PRIMARY_PANEL_ID) {
+                renderer.primaryTiltDeg = existing.pitchDeg
+                val next = renderer.config.copy(screenDistanceM = existing.distanceM)
+                renderer.updateConfig(next)
+                vrPrefs.save(next)
+            }
+            onShowToast("Focus restored")
+        } else {
+            savedFocusPoses[panel.id] = SavedPanelPose(panel.yawDeg, panel.pitchDeg, panel.distanceM)
+            val dir = FloatArray(3)
+            orientationTracker.getForwardRay(dir)
+            val headYaw = Math.toDegrees(atan2(dir[0].toDouble(), -dir[2].toDouble())).toFloat()
+            val headPitch = Math.toDegrees(asin(dir[1].coerceIn(-0.95f, 0.95f).toDouble())).toFloat()
+            panel.yawDeg = headYaw
+            panel.pitchDeg = headPitch
+            if (panel.id == SpatialRenderer.PRIMARY_PANEL_ID) {
+                renderer.primaryTiltDeg = headPitch
+                val next = renderer.config.copy(screenDistanceM = 2.35f)
+                renderer.updateConfig(next)
+                vrPrefs.save(next)
+            } else {
+                panel.distanceM = 1.85f
+            }
+            onShowToast("Focus: Front & Center")
+        }
+        onLayoutChanged()
     }
 
     private fun getHandPointerDir3(): FloatArray {
@@ -216,8 +372,17 @@ class HybridInputManager(
             }
             KeyEvent.KEYCODE_VOLUME_DOWN -> {
                 handTrackingController?.wakeHands()
-                volumeDownDownTimeMs = System.currentTimeMillis()
-                volumeDownLongHandled = false
+                val now = System.currentTimeMillis()
+                volumeDownDownTimeMs = now
+                if (now - lastVolDownPressMs <= 420L) {
+                    lastVolDownPressMs = 0L
+                    volumeDownLongHandled = true
+                    renderer.triggerQuickPeek()
+                    onShowToast("Quick Peek: 5s Passthrough")
+                } else {
+                    lastVolDownPressMs = now
+                    volumeDownLongHandled = false
+                }
                 return true
             }
             KeyEvent.KEYCODE_BUTTON_A,
@@ -363,11 +528,25 @@ class HybridInputManager(
     }
 
     private fun triggerPrimaryClick() {
+        val dir = getPointerDir3()
+        if (renderer.radialAppRing.visible) {
+            val hover = renderer.radialAppRing.intersectRay(dir)
+            if (hover != RadialAppRing.HOVER_NONE) {
+                triggerRingItem(hover)
+                return
+            }
+        }
         val panel = raycastActivePointer(hitUv)
         if (panel != null) {
             dispatchPanelTap(panel, hitUv[0], hitUv[1])
+            handleQuickTapOnPanel(panel)
         } else {
-            cinemaManager.togglePlayPause()
+            val msg = renderer.sandboxManager.onPointerInteraction(dir, isDown = true, isPressed = false, isUp = true)
+            if (msg != null) {
+                onShowToast(msg)
+            } else {
+                cinemaManager.togglePlayPause()
+            }
         }
     }
 
@@ -396,6 +575,29 @@ class HybridInputManager(
             return
         }
 
+        val now = System.currentTimeMillis()
+        if (renderer.radialAppRing.visible) {
+            val ringHover = renderer.radialAppRing.intersectRay(getPointerDir3())
+            renderer.radialAppRing.hoveredIndex = ringHover
+            if (ringHover != RadialAppRing.HOVER_NONE) {
+                if (ringHover != ringDwellIndex) {
+                    ringDwellIndex = ringHover
+                    ringDwellStartMs = now
+                    ringDwellTriggered = false
+                    renderer.radialAppRing.dwellProgress = 0f
+                } else if (!ringDwellTriggered) {
+                    val prog = ((now - ringDwellStartMs).toFloat() / gazeDwellDurationMs).coerceIn(0f, 1f)
+                    renderer.radialAppRing.dwellProgress = prog
+                    if (prog >= 1f) {
+                        ringDwellTriggered = true
+                        renderer.radialAppRing.dwellProgress = 0f
+                        triggerRingItem(ringHover)
+                    }
+                }
+                return
+            }
+        }
+
         val hit = raycastActivePointer(hitUv)
         if (hit == null) {
             renderer.gazeDwellProgress = 0f
@@ -404,7 +606,6 @@ class HybridInputManager(
             return
         }
 
-        val now = System.currentTimeMillis()
         if (hit.id != dwellPanelId) {
             dwellPanelId = hit.id
             dwellStartMs = now
