@@ -15,11 +15,14 @@ import com.manivr.vision.engine.OrientationTracker
 import com.manivr.vision.engine.SpatialPanel
 import com.manivr.vision.engine.SpatialRenderer
 import com.manivr.vision.engine.VrPrefs
+import com.manivr.vision.engine.WorkspaceLayoutMode
 import com.manivr.vision.ui.RadialAppRing
 import com.manivr.vision.ui.SpatialDockPanel
+import com.manivr.vision.ui.VirtualPanelHost
 import kotlin.math.abs
 import kotlin.math.asin
 import kotlin.math.atan2
+import kotlin.math.hypot
 
 class HybridInputManager(
     private val renderer: SpatialRenderer,
@@ -36,6 +39,13 @@ class HybridInputManager(
     private val mainHandler = Handler(Looper.getMainLooper())
 
     var handTrackingController: HandTrackingController? = null
+        set(value) {
+            field = value
+            value?.onPalmQuickTap = { onPalmQuickTap() }
+            value?.onPalmRecenter = { onPalmRecenter() }
+            value?.onMicrogesture = { dir -> onMicrogesture(dir) }
+            renderer.onPassthroughFeedRequirementChanged = { value?.onEnvironmentModeChanged() }
+        }
     var voiceCommandController: VoiceCommandController? = null
 
     @Volatile
@@ -98,6 +108,32 @@ class HybridInputManager(
     private var isHandDrawing: Boolean = false
     private var isTriggerDrawing: Boolean = false
 
+    // Pro window chrome manipulation + kinetic scroll + empty-space passthrough dial state
+    private var activeChromePanel: SpatialPanel? = null
+    private var activeChromeZone: SpatialPanel.ChromeZone = SpatialPanel.ChromeZone.NONE
+    private var grabOffsetYawDeg: Float = 0f
+    private var grabOffsetPitchDeg: Float = 0f
+    private var grabStartPalmSize: Float = 0.1f
+    private var grabStartDistM: Float = 2.2f
+    private var resizeStartWidthM: Float = 1.6f
+    private var resizeAspect: Float = 1.6f
+    private var resizeStartR: Float = 0.5f
+    private val tmpLocalXy = FloatArray(2)
+
+    private var pinchPrevU: Float = 0f
+    private var pinchPrevV: Float = 0f
+    private var isKineticScrolling: Boolean = false
+    private var activeKineticHost: VirtualPanelHost? = null
+
+    private var emptySpacePinchArmed: Boolean = false
+    private var isPassthroughDialDragging: Boolean = false
+    private var emptyPinchStartPitchDeg: Float = 0f
+    private var lastEmptyPinchPitchDeg: Float = 0f
+
+    private var isLeftTriggerKeyHeld: Boolean = false
+    private var isLeftTriggerAxisHeld: Boolean = false
+    private var stickDialActive: Boolean = false
+
     // Dwell tracking
     private var dwellPanelId: String? = null
     private var dwellStartMs: Long = 0L
@@ -137,6 +173,29 @@ class HybridInputManager(
             ringDwellIndex = RadialAppRing.HOVER_NONE
             ringDwellTriggered = false
             if (wasPinching) {
+                activeChromePanel?.let { cp ->
+                    cp.isResizing = false
+                    if (activeChromeZone == SpatialPanel.ChromeZone.GRAB_BAR ||
+                        activeChromeZone.name.startsWith("CORNER_")
+                    ) {
+                        vrPrefs.save(renderer.config)
+                        onLayoutChanged()
+                    }
+                }
+                activeChromePanel = null
+                activeChromeZone = SpatialPanel.ChromeZone.NONE
+                if (isKineticScrolling) {
+                    activeKineticHost?.endKineticDrag()
+                    isKineticScrolling = false
+                    activeKineticHost = null
+                }
+                if (isPassthroughDialDragging) {
+                    renderer.setPassthroughDialHolding(false)
+                    vrPrefs.save(renderer.config)
+                }
+                isPassthroughDialDragging = false
+                emptySpacePinchArmed = false
+
                 val target = activePinchPanelId?.let { renderer.getPanel(it) }
                 if (target != null) {
                     target.intersectRay(rayOrigin, getHandPointerDir3(), handHitUv)
@@ -206,6 +265,11 @@ class HybridInputManager(
             }
         }
 
+        val chromeHit = if (mode == SpatialRenderer.InteractionMode.UI) {
+            renderer.raycastChrome(rayOrigin, handDir, tmpLocalXy)
+        } else {
+            null
+        }
         val secondaryOrInteractiveHit = renderer.raycastClosestPanel(
             rayOrigin, handDir, handHitUv, includePrimary = isPrimaryInteractive
         )
@@ -225,75 +289,230 @@ class HybridInputManager(
         if (pinching && !wasPinching) {
             handDwellPanelId = null
             renderer.gazeDwellProgress = 0f
-            activePinchPanelId = panel?.id
             pinchDownMs = now
             pinchMoved = false
-            pinchStartU = handHitUv[0]
-            pinchStartV = handHitUv[1]
-            if (panel != null && (panel.id != SpatialRenderer.PRIMARY_PANEL_ID || isPrimaryInteractive)) {
-                dispatchPanelTouch(panel, handHitUv[0], handHitUv[1], MotionEvent.ACTION_DOWN)
-            } else if (panel == null) {
-                when (mode) {
-                    SpatialRenderer.InteractionMode.DRAW -> {
-                        isHandDrawing = true
-                        renderer.airDrawingSystem?.onStrokeStart(handDir, palmNorm)
+            isKineticScrolling = false
+            activeKineticHost = null
+            emptySpacePinchArmed = false
+            isPassthroughDialDragging = false
+
+            if (chromeHit != null) {
+                val cPanel = chromeHit.first
+                val cZone = chromeHit.second
+                activeChromePanel = cPanel
+                activeChromeZone = cZone
+                activePinchPanelId = null
+                if (cZone == SpatialPanel.ChromeZone.GRAB_BAR) {
+                    if (cPanel.isLocked) {
+                        onShowToast("Panel Locked")
+                    } else {
+                        val rayYaw = Math.toDegrees(atan2(handDir[0].toDouble(), -handDir[2].toDouble())).toFloat()
+                        val rayPitch = Math.toDegrees(asin(handDir[1].coerceIn(-0.95f, 0.95f).toDouble())).toFloat()
+                        grabOffsetYawDeg = cPanel.yawDeg - rayYaw
+                        grabOffsetPitchDeg = cPanel.pitchDeg - rayPitch
+                        grabStartPalmSize = palmNorm.coerceAtLeast(0.04f)
+                        grabStartDistM = cPanel.distanceM
                     }
-                    SpatialRenderer.InteractionMode.GAME -> {
-                        renderer.balloonPopGame?.popAtRay(handDir)
+                } else if (cZone == SpatialPanel.ChromeZone.CORNER_TL ||
+                    cZone == SpatialPanel.ChromeZone.CORNER_TR ||
+                    cZone == SpatialPanel.ChromeZone.CORNER_BL ||
+                    cZone == SpatialPanel.ChromeZone.CORNER_BR
+                ) {
+                    if (cPanel.isLocked) {
+                        onShowToast("Panel Locked")
+                    } else if (cPanel.projectRayToLocalArcXY(rayOrigin, handDir, tmpLocalXy)) {
+                        cPanel.isResizing = true
+                        resizeStartWidthM = cPanel.widthM
+                        resizeAspect = if (cPanel.heightM > 0.05f) cPanel.widthM / cPanel.heightM else 16f / 9f
+                        resizeStartR = hypot(tmpLocalXy[0], tmpLocalXy[1]).coerceAtLeast(0.14f)
                     }
-                    SpatialRenderer.InteractionMode.UI -> {
-                        isRotatingObject = renderer.interactive3DObjects.startManualRotate(handDir)
+                }
+            } else {
+                activeChromePanel = null
+                activeChromeZone = SpatialPanel.ChromeZone.NONE
+                activePinchPanelId = panel?.id
+                pinchStartU = handHitUv[0]
+                pinchStartV = handHitUv[1]
+                pinchPrevU = handHitUv[0]
+                pinchPrevV = handHitUv[1]
+                if (panel != null && (panel.id != SpatialRenderer.PRIMARY_PANEL_ID || isPrimaryInteractive)) {
+                    dispatchPanelTouch(panel, handHitUv[0], handHitUv[1], MotionEvent.ACTION_DOWN)
+                } else if (panel == null) {
+                    when (mode) {
+                        SpatialRenderer.InteractionMode.DRAW -> {
+                            isHandDrawing = true
+                            renderer.airDrawingSystem?.onStrokeStart(handDir, palmNorm)
+                        }
+                        SpatialRenderer.InteractionMode.GAME -> {
+                            renderer.balloonPopGame?.popAtRay(handDir)
+                        }
+                        SpatialRenderer.InteractionMode.UI -> {
+                            isRotatingObject = renderer.interactive3DObjects.startManualRotate(handDir)
+                            if (!isRotatingObject) {
+                                emptySpacePinchArmed = true
+                                emptyPinchStartPitchDeg = pitchOffsetDeg
+                                lastEmptyPinchPitchDeg = pitchOffsetDeg
+                            }
+                        }
                     }
                 }
             }
         } else if (pinching && wasPinching) {
-            val target = activePinchPanelId?.let { renderer.getPanel(it) }
-            if (target != null && target.intersectRay(rayOrigin, handDir, handHitUv)) {
-                if (abs(handHitUv[0] - pinchStartU) > 0.035f || abs(handHitUv[1] - pinchStartV) > 0.035f) {
-                    pinchMoved = true
+            val cPanel = activeChromePanel
+            if (cPanel != null) {
+                if (!cPanel.isLocked) {
+                    when (activeChromeZone) {
+                        SpatialPanel.ChromeZone.GRAB_BAR -> {
+                            val rayYaw = Math.toDegrees(atan2(handDir[0].toDouble(), -handDir[2].toDouble())).toFloat()
+                            val rayPitch = Math.toDegrees(asin(handDir[1].coerceIn(-0.95f, 0.95f).toDouble())).toFloat()
+                            cPanel.yawDeg = rayYaw + grabOffsetYawDeg
+                            cPanel.pitchDeg = (rayPitch + grabOffsetPitchDeg).coerceIn(-68f, 68f)
+                            if (palmNorm > 0.03f && grabStartPalmSize > 0.03f) {
+                                val depthRatio = (grabStartPalmSize / palmNorm).coerceIn(0.48f, 2.1f)
+                                val targetDist = (grabStartDistM * depthRatio).coerceIn(0.85f, 5.5f)
+                                cPanel.distanceM = cPanel.distanceM + (targetDist - cPanel.distanceM) * 0.25f
+                            }
+                            if (cPanel.id == SpatialRenderer.PRIMARY_PANEL_ID) {
+                                renderer.primaryTiltDeg = cPanel.pitchDeg
+                                val next = renderer.config.copy(screenDistanceM = cPanel.distanceM)
+                                renderer.updateConfig(next)
+                            }
+                        }
+                        SpatialPanel.ChromeZone.CORNER_TL,
+                        SpatialPanel.ChromeZone.CORNER_TR,
+                        SpatialPanel.ChromeZone.CORNER_BL,
+                        SpatialPanel.ChromeZone.CORNER_BR -> {
+                            if (cPanel.isResizing && cPanel.projectRayToLocalArcXY(rayOrigin, handDir, tmpLocalXy)) {
+                                val currR = hypot(tmpLocalXy[0], tmpLocalXy[1]).coerceAtLeast(0.08f)
+                                val scale = (currR / resizeStartR).coerceIn(0.35f, 3.0f)
+                                val newW = (resizeStartWidthM * scale).coerceIn(0.55f, 4.6f)
+                                val newH = (newW / resizeAspect).coerceIn(0.30f, 2.8f)
+                                cPanel.widthM = newW
+                                cPanel.heightM = newH
+                                if (cPanel.id == SpatialRenderer.PRIMARY_PANEL_ID) {
+                                    val nextScale = (newW / 3.2f).coerceIn(0.55f, 1.65f)
+                                    renderer.updateConfig(renderer.config.copy(screenScale = nextScale))
+                                    cinemaManager.syncSubtitlePanelPlacement()
+                                }
+                            }
+                        }
+                        else -> Unit
+                    }
                 }
-                if (target.id != SpatialRenderer.PRIMARY_PANEL_ID || isPrimaryInteractive) {
-                    dispatchPanelTouch(target, handHitUv[0], handHitUv[1], MotionEvent.ACTION_MOVE)
-                }
-            } else if (activePinchPanelId == null) {
-                if (isHandDrawing && mode == SpatialRenderer.InteractionMode.DRAW) {
-                    renderer.airDrawingSystem?.onStrokeMove(handDir, palmNorm)
-                } else if (isRotatingObject && mode == SpatialRenderer.InteractionMode.UI) {
-                    renderer.interactive3DObjects.dragManualRotate(deltaYaw, deltaPitch)
+            } else {
+                val target = activePinchPanelId?.let { renderer.getPanel(it) }
+                if (target != null && target.intersectRay(rayOrigin, handDir, handHitUv)) {
+                    val movedDist = hypot(handHitUv[0] - pinchStartU, handHitUv[1] - pinchStartV)
+                    if (movedDist > 0.025f) {
+                        pinchMoved = true
+                    }
+                    if (target.id != SpatialRenderer.PRIMARY_PANEL_ID || isPrimaryInteractive) {
+                        val host = dockPanel.findHostForPanel(target.id)
+                        if (isScrollablePanelId(target.id) && host != null && movedDist > 0.024f && !host.lastTouchWasSlider) {
+                            if (!isKineticScrolling) {
+                                isKineticScrolling = true
+                                activeKineticHost = host
+                                dispatchPanelTouch(target, handHitUv[0], handHitUv[1], MotionEvent.ACTION_CANCEL)
+                            }
+                            val du = handHitUv[0] - pinchPrevU
+                            val dv = handHitUv[1] - pinchPrevV
+                            host.onKineticDragMove(handHitUv[0], handHitUv[1], du, dv)
+                        } else if (!isKineticScrolling) {
+                            dispatchPanelTouch(target, handHitUv[0], handHitUv[1], MotionEvent.ACTION_MOVE)
+                        }
+                    }
+                    pinchPrevU = handHitUv[0]
+                    pinchPrevV = handHitUv[1]
+                } else if (activePinchPanelId == null) {
+                    if (isHandDrawing && mode == SpatialRenderer.InteractionMode.DRAW) {
+                        renderer.airDrawingSystem?.onStrokeMove(handDir, palmNorm)
+                    } else if (isRotatingObject && mode == SpatialRenderer.InteractionMode.UI) {
+                        renderer.interactive3DObjects.dragManualRotate(deltaYaw, deltaPitch)
+                    } else if (emptySpacePinchArmed && mode == SpatialRenderer.InteractionMode.UI) {
+                        if (!isPassthroughDialDragging && abs(pitchOffsetDeg - emptyPinchStartPitchDeg) > 1.2f) {
+                            isPassthroughDialDragging = true
+                        }
+                        if (isPassthroughDialDragging) {
+                            val dPitch = pitchOffsetDeg - lastEmptyPinchPitchDeg
+                            renderer.adjustPassthroughVisibility(dPitch * 0.032f, holding = true)
+                        }
+                        lastEmptyPinchPitchDeg = pitchOffsetDeg
+                    }
                 }
             }
         } else if (!pinching && wasPinching) {
-            val target = activePinchPanelId?.let { renderer.getPanel(it) }
-            val wasQuickTap = !pinchMoved && (now - pinchDownMs <= 420L)
-            if (target != null) {
-                target.intersectRay(rayOrigin, handDir, handHitUv)
-                if (target.id != SpatialRenderer.PRIMARY_PANEL_ID || isPrimaryInteractive) {
-                    dispatchPanelTouch(target, handHitUv[0], handHitUv[1], MotionEvent.ACTION_UP)
+            val cPanel = activeChromePanel
+            if (cPanel != null) {
+                if (cPanel.isResizing) {
+                    cPanel.isResizing = false
                 }
-                if (wasQuickTap && mode == SpatialRenderer.InteractionMode.UI) {
-                    mainHandler.post { handleQuickTapOnPanel(target) }
+                when (activeChromeZone) {
+                    SpatialPanel.ChromeZone.GRAB_BAR,
+                    SpatialPanel.ChromeZone.CORNER_TL,
+                    SpatialPanel.ChromeZone.CORNER_TR,
+                    SpatialPanel.ChromeZone.CORNER_BL,
+                    SpatialPanel.ChromeZone.CORNER_BR -> {
+                        if (!cPanel.isLocked) {
+                            vrPrefs.save(renderer.config)
+                            onLayoutChanged()
+                        }
+                    }
+                    SpatialPanel.ChromeZone.ACTION_LOCK,
+                    SpatialPanel.ChromeZone.ACTION_FOLLOW,
+                    SpatialPanel.ChromeZone.ACTION_OPACITY,
+                    SpatialPanel.ChromeZone.ACTION_THEATER,
+                    SpatialPanel.ChromeZone.ACTION_LAYOUT,
+                    SpatialPanel.ChromeZone.ACTION_CLOSE -> {
+                        if (now - pinchDownMs <= 650L) {
+                            executeChromeAction(cPanel, activeChromeZone)
+                        }
+                    }
+                    SpatialPanel.ChromeZone.NONE -> Unit
                 }
+                activeChromePanel = null
+                activeChromeZone = SpatialPanel.ChromeZone.NONE
+            } else if (isKineticScrolling) {
+                activeKineticHost?.endKineticDrag()
+                isKineticScrolling = false
+                activeKineticHost = null
+            } else if (isPassthroughDialDragging) {
+                renderer.setPassthroughDialHolding(false)
+                vrPrefs.save(renderer.config)
+                isPassthroughDialDragging = false
+                emptySpacePinchArmed = false
             } else {
-                if (isHandDrawing) {
-                    renderer.airDrawingSystem?.onStrokeEnd()
-                    isHandDrawing = false
-                }
-                if (isRotatingObject) {
-                    renderer.interactive3DObjects.endManualRotate()
-                    isRotatingObject = false
+                emptySpacePinchArmed = false
+                val target = activePinchPanelId?.let { renderer.getPanel(it) }
+                val wasQuickTap = !pinchMoved && (now - pinchDownMs <= 420L)
+                if (target != null) {
+                    target.intersectRay(rayOrigin, handDir, handHitUv)
+                    if (target.id != SpatialRenderer.PRIMARY_PANEL_ID || isPrimaryInteractive) {
+                        dispatchPanelTouch(target, handHitUv[0], handHitUv[1], MotionEvent.ACTION_UP)
+                    }
+                    if (wasQuickTap && mode == SpatialRenderer.InteractionMode.UI) {
+                        mainHandler.post { handleQuickTapOnPanel(target) }
+                    }
+                } else {
+                    if (isHandDrawing) {
+                        renderer.airDrawingSystem?.onStrokeEnd()
+                        isHandDrawing = false
+                    }
+                    if (isRotatingObject) {
+                        renderer.interactive3DObjects.endManualRotate()
+                        isRotatingObject = false
+                    }
                 }
             }
             activePinchPanelId = null
         } else if (!pinching) {
-            // Point-and-Dwell (0.6s radial progress ring on cursor to click)
-            val dwellPanel = secondaryOrInteractiveHit
-            if (dwellPanel == null) {
-                handDwellPanelId = null
-                handDwellTriggered = false
-                renderer.gazeDwellProgress = 0f
-            } else {
-                if (dwellPanel.id != handDwellPanelId) {
-                    handDwellPanelId = dwellPanel.id
+            // Point-and-Dwell (0.6s radial progress ring on cursor to click panel or action strip button)
+            val dwellAction = chromeHit?.takeIf {
+                it.second.name.startsWith("ACTION_")
+            }
+            if (dwellAction != null) {
+                val key = "${dwellAction.first.id}:${dwellAction.second.name}"
+                if (key != handDwellPanelId) {
+                    handDwellPanelId = key
                     handDwellStartMs = now
                     handDwellTriggered = false
                     renderer.gazeDwellProgress = 0f
@@ -303,12 +522,183 @@ class HybridInputManager(
                     if (progress >= 1f) {
                         handDwellTriggered = true
                         renderer.gazeDwellProgress = 0f
-                        dispatchPanelTap(dwellPanel, handHitUv[0], handHitUv[1])
+                        executeChromeAction(dwellAction.first, dwellAction.second)
+                    }
+                }
+            } else {
+                val dwellPanel = secondaryOrInteractiveHit
+                if (dwellPanel == null) {
+                    handDwellPanelId = null
+                    handDwellTriggered = false
+                    renderer.gazeDwellProgress = 0f
+                } else {
+                    if (dwellPanel.id != handDwellPanelId) {
+                        handDwellPanelId = dwellPanel.id
+                        handDwellStartMs = now
+                        handDwellTriggered = false
+                        renderer.gazeDwellProgress = 0f
+                    } else if (!handDwellTriggered) {
+                        val progress = ((now - handDwellStartMs).toFloat() / handDwellDurationMs).coerceIn(0f, 1f)
+                        renderer.gazeDwellProgress = progress
+                        if (progress >= 1f) {
+                            handDwellTriggered = true
+                            renderer.gazeDwellProgress = 0f
+                            dispatchPanelTap(dwellPanel, handHitUv[0], handHitUv[1])
+                        }
                     }
                 }
             }
         }
         wasPinching = pinching
+    }
+
+    private fun isScrollablePanelId(id: String): Boolean =
+        id == SpatialBrowserPanel.PANEL_ID ||
+            id == SpatialDockPanel.CINEMA_CONTROLS_PANEL_ID ||
+            id == SpatialDockPanel.APPS_DRAWER_PANEL_ID ||
+            id == "cinema_home"
+
+    private fun executeChromeAction(panel: SpatialPanel, zone: SpatialPanel.ChromeZone) {
+        when (zone) {
+            SpatialPanel.ChromeZone.ACTION_LOCK -> {
+                panel.isLocked = !panel.isLocked
+                mainHandler.post {
+                    onLayoutChanged()
+                    onShowToast(if (panel.isLocked) "Window Locked" else "Window Unlocked")
+                }
+            }
+            SpatialPanel.ChromeZone.ACTION_FOLLOW -> {
+                panel.followHead = !panel.followHead
+                mainHandler.post {
+                    onLayoutChanged()
+                    onShowToast(if (panel.followHead) "Follow Head: ON" else "Follow Head: OFF")
+                }
+            }
+            SpatialPanel.ChromeZone.ACTION_OPACITY -> {
+                val nextOpacity = when {
+                    panel.opacity > 0.90f -> 0.80f
+                    panel.opacity > 0.70f -> 0.60f
+                    panel.opacity > 0.50f -> 0.40f
+                    else -> 1.0f
+                }
+                panel.opacity = nextOpacity
+                mainHandler.post {
+                    onLayoutChanged()
+                    onShowToast("Opacity: ${(nextOpacity * 100).toInt()}%")
+                }
+            }
+            SpatialPanel.ChromeZone.ACTION_THEATER -> {
+                mainHandler.post {
+                    val active = renderer.toggleTheaterMode(panel.id, dockPanel.dockPanel) {
+                        onLayoutChanged()
+                    }
+                    onShowToast(if (active) "Theater Mode: ON" else "Theater Mode: OFF")
+                }
+            }
+            SpatialPanel.ChromeZone.ACTION_LAYOUT -> {
+                mainHandler.post {
+                    val mode = renderer.toggleWorkspaceLayoutMode()
+                    vrPrefs.save(renderer.config)
+                    onLayoutChanged()
+                    onShowToast(
+                        if (mode == WorkspaceLayoutMode.CURVED_CAROUSEL) "Layout: Curved Carousel"
+                        else "Layout: Free Float"
+                    )
+                }
+            }
+            SpatialPanel.ChromeZone.ACTION_CLOSE -> {
+                if (panel.id == SpatialRenderer.PRIMARY_PANEL_ID) {
+                    if (cinemaManager.isVideoActive) {
+                        cinemaManager.stopToHome()
+                    } else {
+                        panel.visible = false
+                    }
+                } else {
+                    panel.visible = false
+                }
+                mainHandler.post {
+                    onLayoutChanged()
+                    onShowToast("Window Closed")
+                }
+            }
+            else -> Unit
+        }
+    }
+
+    private fun onPalmQuickTap() {
+        val visible = dockPanel.toggleDockVisibility()
+        onShowToast(if (visible) "Quick Controls" else "Dock Hidden")
+    }
+
+    private fun onPalmRecenter() {
+        renderer.recenterYaw()
+        renderer.cursorYawOffsetDeg = 0f
+        renderer.cursorPitchOffsetDeg = 0f
+        onShowToast("View Recentered")
+    }
+
+    private fun onMicrogesture(dir: HandTrackingController.MicrogestureDir) {
+        val ptrDir = getPointerDir3()
+        when (dir) {
+            HandTrackingController.MicrogestureDir.LEFT,
+            HandTrackingController.MicrogestureDir.RIGHT -> {
+                val forward = dir == HandTrackingController.MicrogestureDir.RIGHT
+                val chromeHit = renderer.raycastChrome(rayOrigin, getPointerDir3(), tmpLocalXy)
+            ?.takeIf { it.second.name.startsWith("ACTION_") }
+        if (chromeHit != null) {
+            val key = "${chromeHit.first.id}:${chromeHit.second.name}"
+            if (key != dwellPanelId) {
+                dwellPanelId = key
+                dwellStartMs = now
+                dwellTriggered = false
+                renderer.gazeDwellProgress = 0f
+                return
+            }
+            if (!dwellTriggered) {
+                val elapsed = now - dwellStartMs
+                val progress = (elapsed.toFloat() / gazeDwellDurationMs).coerceIn(0f, 1f)
+                renderer.gazeDwellProgress = progress
+                if (progress >= 1f) {
+                    dwellTriggered = true
+                    renderer.gazeDwellProgress = 0f
+                    executeChromeAction(chromeHit.first, chromeHit.second)
+                }
+            }
+            return
+        }
+
+        val hit = raycastActivePointer(hitUv)
+                val overBrowser = hit?.id == SpatialBrowserPanel.PANEL_ID ||
+                    (browserPanel.panel.visible && !cinemaManager.isVideoActive)
+                if (overBrowser) {
+                    dockPanel.findHostForPanel(SpatialBrowserPanel.PANEL_ID)
+                        ?.navigateWebView(forward) { handled ->
+                            onShowToast(
+                                if (handled) (if (forward) "Browser: Forward" else "Browser: Back")
+                                else (if (forward) "No Forward Page" else "No Back Page")
+                            )
+                        }
+                } else {
+                    cinemaManager.seekByMs(if (forward) 10_000L else -10_000L)
+                    onShowToast(if (forward) "Seek +10s" else "Seek -10s")
+                }
+            }
+            HandTrackingController.MicrogestureDir.UP,
+            HandTrackingController.MicrogestureDir.DOWN -> {
+                val isUp = dir == HandTrackingController.MicrogestureDir.UP
+                val hitPanel = raycastActivePointer(hitUv)
+                val hitChrome = renderer.raycastChrome(rayOrigin, ptrDir, tmpLocalXy)
+                if (hitPanel == null && hitChrome == null) {
+                    val next = renderer.adjustPassthroughVisibility(if (isUp) 0.12f else -0.12f, holding = false)
+                    vrPrefs.save(renderer.config)
+                    onShowToast("Passthrough: ${(next * 100).toInt()}%")
+                } else {
+                    renderer.adjustMusicVolume(raise = isUp)
+                    onShowToast(if (isUp) "Volume +" else "Volume -")
+                }
+            }
+            HandTrackingController.MicrogestureDir.NONE -> Unit
+        }
     }
 
     private fun triggerRingItem(hoverIdx: Int) {
@@ -471,11 +861,40 @@ class HybridInputManager(
                 renderer.cursorPitchOffsetDeg = 0f
                 return true
             }
+            KeyEvent.KEYCODE_BUTTON_L2 -> {
+                isLeftTriggerKeyHeld = true
+                return true
+            }
+            KeyEvent.KEYCODE_BUTTON_Y -> {
+                val mode = renderer.toggleWorkspaceLayoutMode()
+                vrPrefs.save(renderer.config)
+                onLayoutChanged()
+                onShowToast(
+                    if (mode == WorkspaceLayoutMode.CURVED_CAROUSEL) "Layout: Curved Carousel"
+                    else "Layout: Free Float"
+                )
+                return true
+            }
+            KeyEvent.KEYCODE_BUTTON_X -> {
+                val enabled = renderer.toggleMicrogestures()
+                vrPrefs.save(renderer.config)
+                onShowToast(if (enabled) "Microgestures: ON" else "Microgestures: OFF")
+                return true
+            }
         }
         return false
     }
 
     fun handleKeyUp(keyCode: Int): Boolean {
+        if (keyCode == KeyEvent.KEYCODE_BUTTON_L2) {
+            isLeftTriggerKeyHeld = false
+            if (stickDialActive) {
+                stickDialActive = false
+                renderer.setPassthroughDialHolding(false)
+                vrPrefs.save(renderer.config)
+            }
+            return true
+        }
         if (keyCode == KeyEvent.KEYCODE_VOLUME_DOWN) {
             if (!volumeDownLongHandled) {
                 handleBackAction()
@@ -492,15 +911,32 @@ class HybridInputManager(
         if (!isJoystick && !isMouse) return false
 
         if (isJoystick) {
+            val lTrig = maxOf(
+                event.getAxisValue(MotionEvent.AXIS_LTRIGGER),
+                event.getAxisValue(MotionEvent.AXIS_BRAKE)
+            )
+            isLeftTriggerAxisHeld = lTrig > 0.35f
+            val triggerHeld = isLeftTriggerKeyHeld || isLeftTriggerAxisHeld
+
             val rx = event.getAxisValue(MotionEvent.AXIS_Z).let {
                 if (abs(it) > 0.15f) it else event.getAxisValue(MotionEvent.AXIS_X)
             }
             val ry = event.getAxisValue(MotionEvent.AXIS_RZ).let {
                 if (abs(it) > 0.15f) it else event.getAxisValue(MotionEvent.AXIS_Y)
             }
-            if (abs(rx) > 0.15f || abs(ry) > 0.15f) {
-                renderer.cursorYawOffsetDeg = (renderer.cursorYawOffsetDeg + rx * 2.2f).coerceIn(-35f, 35f)
-                renderer.cursorPitchOffsetDeg = (renderer.cursorPitchOffsetDeg - ry * 2.2f).coerceIn(-25f, 25f)
+            if (triggerHeld && abs(ry) > 0.15f) {
+                stickDialActive = true
+                renderer.adjustPassthroughVisibility(-ry * 0.032f, holding = true)
+            } else {
+                if (stickDialActive) {
+                    stickDialActive = false
+                    renderer.setPassthroughDialHolding(false)
+                    vrPrefs.save(renderer.config)
+                }
+                if (abs(rx) > 0.15f || abs(ry) > 0.15f) {
+                    renderer.cursorYawOffsetDeg = (renderer.cursorYawOffsetDeg + rx * 2.2f).coerceIn(-35f, 35f)
+                    renderer.cursorPitchOffsetDeg = (renderer.cursorPitchOffsetDeg - ry * 2.2f).coerceIn(-25f, 25f)
+                }
             }
         }
 
@@ -508,9 +944,12 @@ class HybridInputManager(
             val vScroll = event.getAxisValue(MotionEvent.AXIS_VSCROLL)
             if (abs(vScroll) > 0.01f) {
                 val panel = raycastActivePointer(hitUv)
-                if (panel != null) {
+                if (panel != null && !isLeftTriggerKeyHeld && !isLeftTriggerAxisHeld) {
                     dockPanel.findHostForPanel(panel.id)
                         ?.dispatchScrollUV(hitUv[0], hitUv[1], vScroll)
+                } else {
+                    renderer.adjustPassthroughVisibility(vScroll * 0.075f, holding = false)
+                    vrPrefs.save(renderer.config)
                 }
             }
             val buttons = event.buttonState
@@ -588,6 +1027,11 @@ class HybridInputManager(
                 triggerRingItem(hover)
                 return
             }
+        }
+        val chromeHit = renderer.raycastChrome(rayOrigin, dir, tmpLocalXy)
+        if (chromeHit != null && chromeHit.second.name.startsWith("ACTION_")) {
+            executeChromeAction(chromeHit.first, chromeHit.second)
+            return
         }
         val panel = raycastActivePointer(hitUv)
         if (panel != null) {
@@ -675,6 +1119,30 @@ class HybridInputManager(
                 }
                 return
             }
+        }
+
+        val chromeHit = renderer.raycastChrome(rayOrigin, getPointerDir3(), tmpLocalXy)
+            ?.takeIf { it.second.name.startsWith("ACTION_") }
+        if (chromeHit != null) {
+            val key = "${chromeHit.first.id}:${chromeHit.second.name}"
+            if (key != dwellPanelId) {
+                dwellPanelId = key
+                dwellStartMs = now
+                dwellTriggered = false
+                renderer.gazeDwellProgress = 0f
+                return
+            }
+            if (!dwellTriggered) {
+                val elapsed = now - dwellStartMs
+                val progress = (elapsed.toFloat() / gazeDwellDurationMs).coerceIn(0f, 1f)
+                renderer.gazeDwellProgress = progress
+                if (progress >= 1f) {
+                    dwellTriggered = true
+                    renderer.gazeDwellProgress = 0f
+                    executeChromeAction(chromeHit.first, chromeHit.second)
+                }
+            }
+            return
         }
 
         val hit = raycastActivePointer(hitUv)

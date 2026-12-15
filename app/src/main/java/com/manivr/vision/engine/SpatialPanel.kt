@@ -25,8 +25,28 @@ class SpatialPanel(
     @Volatile var stereoMode: Int = GlShaders.ExternalOESVideoShader.STEREO_MONO,
     @Volatile var brightness: Float = 1.0f,
     @Volatile var borderHighlight: Float = 0.0f,
-    @Volatile var isTransparent: Boolean = false
+    @Volatile var isTransparent: Boolean = false,
+    @Volatile var isLocked: Boolean = false,
+    @Volatile var followHead: Boolean = false,
+    @Volatile var opacity: Float = 1.0f,
+    @Volatile var isResizing: Boolean = false,
+    @Volatile var hoveredChrome: ChromeZone = ChromeZone.NONE
 ) {
+    enum class ChromeZone {
+        NONE,
+        GRAB_BAR,
+        CORNER_TL,
+        CORNER_TR,
+        CORNER_BL,
+        CORNER_BR,
+        ACTION_LOCK,
+        ACTION_FOLLOW,
+        ACTION_OPACITY,
+        ACTION_THEATER,
+        ACTION_LAYOUT,
+        ACTION_CLOSE
+    }
+
     val defaultYawDeg: Float = yawDeg
     val defaultPitchDeg: Float = pitchDeg
     val defaultDistanceM: Float = distanceM
@@ -51,6 +71,11 @@ class SpatialPanel(
         heightM = defaultHeightM
         curvatureDeg = defaultCurvatureDeg
         visible = defaultVisible
+        isLocked = false
+        followHead = false
+        opacity = 1.0f
+        isResizing = false
+        hoveredChrome = ChromeZone.NONE
     }
     var oesTextureId: Int = 0
         private set
@@ -66,6 +91,7 @@ class SpatialPanel(
     private var builtWidth = -1f
     private var builtHeight = -1f
     private var builtCurvature = -1f
+    private var builtFlatUnit = false
 
     private val modelMatrix = FloatArray(16)
     private val invModelMatrix = FloatArray(16)
@@ -79,6 +105,7 @@ class SpatialPanel(
         builtWidth = -1f
         builtHeight = -1f
         builtCurvature = -1f
+        builtFlatUnit = false
         oesTextureId = 0
         frameAvailable.set(false)
         surface?.release()
@@ -116,18 +143,27 @@ class SpatialPanel(
         val w = widthM
         val h = heightM
         val c = curvatureDeg
-        if (mesh != null && w == builtWidth && h == builtHeight && c == builtCurvature) {
+        if (c <= 1f) {
+            if (mesh != null && builtFlatUnit) return
+            mesh?.release()
+            mesh = GlMeshes.createFlatQuadMesh(widthM = 1.0f, heightM = 1.0f)
+            builtWidth = 1.0f
+            builtHeight = 1.0f
+            builtCurvature = 0f
+            builtFlatUnit = true
             return
         }
-        mesh?.release()
-        mesh = if (c > 1f) {
-            GlMeshes.createCurvedCylinderMesh(arcAngleDeg = c, widthM = w, heightM = h)
-        } else {
-            GlMeshes.createFlatQuadMesh(widthM = w, heightM = h)
+        if (mesh != null && !builtFlatUnit) {
+            if (isResizing || (w == builtWidth && h == builtHeight && c == builtCurvature)) {
+                return
+            }
         }
+        mesh?.release()
+        mesh = GlMeshes.createCurvedCylinderMesh(arcAngleDeg = c, widthM = w, heightM = h)
         builtWidth = w
         builtHeight = h
         builtCurvature = c
+        builtFlatUnit = false
     }
 
     fun computeModelMatrix(outMatrix: FloatArray) {
@@ -135,6 +171,164 @@ class SpatialPanel(
         Matrix.rotateM(outMatrix, 0, -yawDeg, 0f, 1f, 0f)
         Matrix.rotateM(outMatrix, 0, pitchDeg, 1f, 0f, 0f)
         Matrix.translateM(outMatrix, 0, 0f, 0f, -distanceM)
+    }
+
+    fun computeRenderMatrix(outMatrix: FloatArray) {
+        computeModelMatrix(outMatrix)
+        if (curvatureDeg <= 1f) {
+            Matrix.scaleM(outMatrix, 0, widthM, heightM, 1f)
+        } else if (isResizing && builtWidth > 0.05f && builtHeight > 0.05f) {
+            Matrix.scaleM(outMatrix, 0, widthM / builtWidth, heightM / builtHeight, 1f)
+        }
+    }
+
+    fun localArcTo3D(arcX: Float, y: Float, out3: FloatArray) {
+        if (curvatureDeg <= 1f) {
+            out3[0] = arcX
+            out3[1] = y
+            out3[2] = 0f
+            return
+        }
+        val arcRad = Math.toRadians(curvatureDeg.toDouble()).toFloat().coerceAtLeast(0.05f)
+        val radius = widthM / arcRad
+        val theta = (arcX / radius).coerceIn(-1.4f, 1.4f)
+        out3[0] = radius * sin(theta)
+        out3[1] = y
+        out3[2] = radius * (1f - cos(theta))
+    }
+
+    fun actionStripMetrics(outMetrics: FloatArray) {
+        // [0] = btnW, [1] = gap, [2] = startX (center of btn 0), [3] = centerY
+        val btnW = minOf(0.125f, (widthM * 0.90f) / 6.8f).coerceAtLeast(0.075f)
+        val gap = btnW * 0.16f
+        val totalSpan = 6f * btnW + 5f * gap
+        outMetrics[0] = btnW
+        outMetrics[1] = gap
+        outMetrics[2] = -totalSpan * 0.5f + btnW * 0.5f
+        outMetrics[3] = heightM * 0.5f + 0.078f
+    }
+
+    fun projectRayToLocalArcXY(rayOrigin: FloatArray, rayDir: FloatArray, outXy: FloatArray): Boolean {
+        computeModelMatrix(modelMatrix)
+        if (!Matrix.invertM(invModelMatrix, 0, modelMatrix, 0)) return false
+
+        tmpOrigin4[0] = rayOrigin[0]
+        tmpOrigin4[1] = rayOrigin[1]
+        tmpOrigin4[2] = rayOrigin[2]
+        tmpOrigin4[3] = 1f
+        tmpDir4[0] = rayDir[0]
+        tmpDir4[1] = rayDir[1]
+        tmpDir4[2] = rayDir[2]
+        tmpDir4[3] = 0f
+
+        Matrix.multiplyMV(localOrigin, 0, invModelMatrix, 0, tmpOrigin4, 0)
+        Matrix.multiplyMV(localDir, 0, invModelMatrix, 0, tmpDir4, 0)
+
+        val ox = localOrigin[0]
+        val oy = localOrigin[1]
+        val oz = localOrigin[2]
+        val dx = localDir[0]
+        val dy = localDir[1]
+        val dz = localDir[2]
+
+        if (curvatureDeg <= 1f) {
+            if (abs(dz) < 1e-5f) return false
+            val t = -oz / dz
+            if (t <= 0.05f) return false
+            outXy[0] = ox + t * dx
+            outXy[1] = oy + t * dy
+            return true
+        }
+
+        val arcRad = Math.toRadians(curvatureDeg.toDouble()).toFloat().coerceAtLeast(0.05f)
+        val radius = widthM / arcRad
+        val cz = oz - radius
+        val a = dx * dx + dz * dz
+        if (a < 1e-6f) return false
+        val b = 2f * (ox * dx + cz * dz)
+        val c = ox * ox + cz * cz - radius * radius
+        val disc = b * b - 4f * a * c
+        if (disc >= 0f) {
+            val sqrtDisc = sqrt(disc)
+            val t1 = (-b - sqrtDisc) / (2f * a)
+            val t2 = (-b + sqrtDisc) / (2f * a)
+            val t = if (t2 > 0.05f) t2 else t1
+            if (t > 0.05f) {
+                val hx = ox + t * dx
+                val hy = oy + t * dy
+                val hz = oz + t * dz
+                val theta = atan2(hx, radius - hz)
+                outXy[0] = theta * radius
+                outXy[1] = hy
+                return true
+            }
+        }
+        // Fallback to z=0 plane for far corners outside cylinder radius
+        if (abs(dz) < 1e-5f) return false
+        val tPlane = -oz / dz
+        if (tPlane <= 0.05f) return false
+        outXy[0] = ox + tPlane * dx
+        outXy[1] = oy + tPlane * dy
+        return true
+    }
+
+    fun intersectChromeRay(
+        rayOrigin: FloatArray,
+        rayDir: FloatArray,
+        xyScratch: FloatArray = FloatArray(2)
+    ): ChromeZone {
+        if (!visible) return ChromeZone.NONE
+        if (!projectRayToLocalArcXY(rayOrigin, rayDir, xyScratch)) return ChromeZone.NONE
+        val hx = xyScratch[0]
+        val hy = xyScratch[1]
+        val halfW = widthM * 0.5f
+        val halfH = heightM * 0.5f
+
+        // 1. Bottom grab bar
+        val barHalfW = minOf(halfW * 0.70f, 0.36f).coerceAtLeast(0.15f)
+        if (hy in (-halfH - 0.145f)..(-halfH - 0.015f) && abs(hx) <= barHalfW + 0.03f) {
+            return ChromeZone.GRAB_BAR
+        }
+
+        // 2. Top action strip (6 buttons)
+        val metrics = FloatArray(4)
+        actionStripMetrics(metrics)
+        val btnW = metrics[0]
+        val gap = metrics[1]
+        val startX = metrics[2]
+        val centerY = metrics[3]
+        val btnHalfH = 0.058f
+        if (abs(hy - centerY) <= btnHalfH) {
+            val step = btnW + gap
+            for (i in 0 until 6) {
+                val cx = startX + i * step
+                if (abs(hx - cx) <= btnW * 0.55f) {
+                    return when (i) {
+                        0 -> ChromeZone.ACTION_LOCK
+                        1 -> ChromeZone.ACTION_FOLLOW
+                        2 -> ChromeZone.ACTION_OPACITY
+                        3 -> ChromeZone.ACTION_THEATER
+                        4 -> ChromeZone.ACTION_LAYOUT
+                        else -> ChromeZone.ACTION_CLOSE
+                    }
+                }
+            }
+        }
+
+        // 3. 4 corner resize handles (slightly outside corners so inner panel buttons remain unobstructed)
+        val outerPad = 0.125f
+        val innerPad = 0.045f
+        val nearLeft = hx in (-halfW - outerPad)..(-halfW + innerPad)
+        val nearRight = hx in (halfW - innerPad)..(halfW + outerPad)
+        val nearTop = hy in (halfH - innerPad)..(halfH + outerPad)
+        val nearBottom = hy in (-halfH - outerPad)..(-halfH + innerPad)
+
+        if (nearLeft && nearTop) return ChromeZone.CORNER_TL
+        if (nearRight && nearTop) return ChromeZone.CORNER_TR
+        if (nearLeft && nearBottom) return ChromeZone.CORNER_BL
+        if (nearRight && nearBottom) return ChromeZone.CORNER_BR
+
+        return ChromeZone.NONE
     }
 
     /**

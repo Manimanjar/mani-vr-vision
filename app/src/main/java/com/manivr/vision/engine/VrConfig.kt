@@ -31,6 +31,11 @@ enum class InputMode {
     BLUETOOTH_HID
 }
 
+enum class WorkspaceLayoutMode {
+    FREE_FLOAT,
+    CURVED_CAROUSEL
+}
+
 data class VrConfig(
     val lensPreset: LensPreset = LensPreset.VR_BOX_2,
     val environmentMode: EnvironmentMode = EnvironmentMode.AMOLED_VOID,
@@ -45,10 +50,13 @@ data class VrConfig(
     val lock120Hz: Boolean = true,
     val sbsEnabled: Boolean = true,
     val passthroughDimmer: Float = 0.85f,
+    val passthroughOverlayOpacity: Float = 0.0f,
     val renderScale: Float = 0.90f,
     val swapHands: Boolean = false,
     val showHandSkeleton: Boolean = true,
     val screenWarmth: Float = 0.0f,
     val screenBrightness: Float = 1.0f,
-    val autoNextVideo: Boolean = true
+    val autoNextVideo: Boolean = true,
+    val microgesturesEnabled: Boolean = true,
+    val workspaceLayoutMode: WorkspaceLayoutMode = WorkspaceLayoutMode.FREE_FLOAT
 )

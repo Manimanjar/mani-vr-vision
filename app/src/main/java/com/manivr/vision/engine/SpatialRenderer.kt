@@ -17,6 +17,10 @@ import javax.microedition.khronos.opengles.GL10
 import kotlin.math.abs
 import kotlin.math.asin
 import kotlin.math.atan2
+import kotlin.math.cos
+import kotlin.math.exp
+import kotlin.math.roundToInt
+import kotlin.math.sin
 import kotlin.math.sqrt
 import kotlin.math.tan
 import com.manivr.vision.sandbox.AirDrawingSystem
@@ -100,7 +104,8 @@ class SpatialRenderer(
     private var handCount: Int = 0
     private val handJoints = Array(2) { FloatArray(63) }
     private val handIsRight = BooleanArray(2)
-    private val handVertArray = FloatArray(65 * 3) // 42 bone verts + 21 joint verts + 2 laser verts
+    private val handConfidence = floatArrayOf(1.0f, 1.0f)
+    private val handVertArray = FloatArray(128 * 3) // 42 bone + 21 joint + 2 laser + up to 36 pinch ring verts
     private val handVertBuffer: FloatBuffer = ByteBuffer
         .allocateDirect(handVertArray.size * 4)
         .order(ByteOrder.nativeOrder())
@@ -108,8 +113,20 @@ class SpatialRenderer(
     private var handVaoId: Int = 0
     private var handVboId: Int = 0
 
+    // Reusable dynamic buffer for 3D HUD overlays (Panel Chrome, Passthrough Dial, Microgesture Arrows)
+    private val hudVertArray = FloatArray(600 * 3)
+    private val hudVertBuffer: FloatBuffer = ByteBuffer
+        .allocateDirect(hudVertArray.size * 4)
+        .order(ByteOrder.nativeOrder())
+        .asFloatBuffer()
+    private var hudVaoId: Int = 0
+    private var hudVboId: Int = 0
+
     @Volatile
     var isCameraXPassthroughActive: Boolean = false
+
+    @Volatile
+    var handPinchRatio: Float = 1.0f
 
     @Volatile
     var gazeDwellProgress: Float = 0f
@@ -139,7 +156,38 @@ class SpatialRenderer(
     var onEnvironmentChanged: ((EnvironmentMode) -> Unit)? = null
 
     @Volatile
+    var onPassthroughFeedRequirementChanged: (() -> Unit)? = null
+
+    @Volatile
     var grabbedPanel: SpatialPanel? = null
+
+    private var lastPassthroughFeedNeeded: Boolean = false
+    private var lastFrameNs: Long = 0L
+
+    // Passthrough 3D Dial HUD state
+    @Volatile
+    private var passthroughDialValue: Float = 0f
+    @Volatile
+    private var passthroughDialLastUpdateMs: Long = 0L
+    @Volatile
+    private var passthroughDialHolding: Boolean = false
+
+    // Palm recenter fill ring HUD state
+    private val overlayLock = Any()
+    private var palmRecenterActive: Boolean = false
+    private var palmRecenterProgress: Float = 0f
+    private val palmRecenterPos = FloatArray(3)
+
+    // Microgesture directional indicator HUD state
+    private var microHudActive: Boolean = false
+    private var microHudDir: Int = 0
+    private val microHudPos = FloatArray(3)
+    private val tmpArcPt = FloatArray(3)
+    private val tmpLocalMat = FloatArray(16)
+    private val billboardMatrix = FloatArray(16)
+    private val tmpVec4In = FloatArray(4)
+    private val tmpVec4Out = FloatArray(4)
+    private val tmpChromeXy = FloatArray(2)
 
     enum class InteractionMode {
         UI,
@@ -202,6 +250,9 @@ class SpatialRenderer(
         passthroughTexId = 0
         handVaoId = 0
         handVboId = 0
+        hudVaoId = 0
+        hudVboId = 0
+        lastFrameNs = System.nanoTime()
 
         GLES30.glClearColor(0f, 0f, 0f, 1f)
         GLES30.glEnable(GLES30.GL_DEPTH_TEST)
@@ -214,6 +265,7 @@ class SpatialRenderer(
         reticleShader = GlShaders.ReticleAndRayShader()
         handSkeletonShader = GlShaders.HandSkeletonShader()
         initHandSkeletonGlBuffers()
+        initHudGlBuffers()
         radialAppRing.initGl()
         interactive3DObjects.initGl()
         airDrawingSystem?.initGl()
@@ -293,25 +345,54 @@ class SpatialRenderer(
         orientationTracker.getForwardRay(forwardRay)
         updateQuickPeekIfActive()
 
+        val nowNs = System.nanoTime()
+        val dtSec = if (lastFrameNs == 0L) 0.016f else ((nowNs - lastFrameNs) * 1e-9f).coerceIn(0.001f, 0.05f)
+        lastFrameNs = nowNs
+
+        val headYaw = Math.toDegrees(atan2(forwardRay[0].toDouble(), -forwardRay[2].toDouble())).toFloat()
+        val headPitch = Math.toDegrees(asin(forwardRay[1].coerceIn(-0.95f, 0.95f).toDouble())).toFloat()
+
         grabbedPanel?.let { grabbed ->
-            if (grabbed.visible) {
-                val targetYaw = Math.toDegrees(
-                    atan2(forwardRay[0].toDouble(), -forwardRay[2].toDouble())
-                ).toFloat()
-                val targetPitch = Math.toDegrees(
-                    asin(forwardRay[1].coerceIn(-0.95f, 0.95f).toDouble())
-                ).toFloat()
-                grabbed.yawDeg = targetYaw
-                grabbed.pitchDeg = targetPitch
+            if (grabbed.visible && !grabbed.isLocked) {
+                grabbed.yawDeg = headYaw
+                grabbed.pitchDeg = headPitch
             } else {
                 grabbedPanel = null
             }
         }
 
-        // Update panel hover highlights
+        // Smooth lazy-follow head slerp for panels with [Follow Head] enabled
+        val followAlpha = 1f - exp(-dtSec * 3.8f)
         for (panel in panels) {
-            val hit = panel.intersectRay(rayOriginZero, forwardRay, hitUv)
-            panel.borderHighlight = if (hit && panel.id != PRIMARY_PANEL_ID) 0.9f else 0f
+            if (!panel.visible || !panel.followHead || panel.isLocked || grabbedPanel === panel) continue
+            val dYaw = shortestAngleDeltaDeg(panel.yawDeg, headYaw)
+            val dPitch = headPitch - panel.pitchDeg
+            if (abs(dYaw) > 4.5f || abs(dPitch) > 3.5f) {
+                panel.yawDeg = normalizeAngleDeg(panel.yawDeg + dYaw * followAlpha)
+                panel.pitchDeg = (panel.pitchDeg + dPitch * followAlpha).coerceIn(-68f, 68f)
+                if (panel.id == PRIMARY_PANEL_ID) {
+                    primaryTiltDeg = panel.pitchDeg
+                }
+            }
+        }
+
+        // Update panel hover highlights (use active pointer ray if hand ray active, else head forward ray)
+        computeActivePointerRay(forwardRay, tmpArcPt)
+        for (panel in panels) {
+            val hitContent = panel.intersectRay(rayOriginZero, tmpArcPt, hitUv)
+            val hitChrome = if (panel.id != "cinema_subtitles") {
+                panel.intersectChromeRay(rayOriginZero, tmpArcPt, tmpChromeXy)
+            } else {
+                SpatialPanel.ChromeZone.NONE
+            }
+            panel.hoveredChrome = hitChrome
+            panel.borderHighlight = if ((hitContent || hitChrome != SpatialPanel.ChromeZone.NONE) && panel.id != PRIMARY_PANEL_ID) {
+                0.9f
+            } else if (hitChrome != SpatialPanel.ChromeZone.NONE && panel.id == PRIMARY_PANEL_ID) {
+                0.7f
+            } else {
+                0f
+            }
         }
 
         val elapsedSec = (System.nanoTime() - startTimeNs) * 1e-9f
@@ -375,12 +456,21 @@ class SpatialRenderer(
                 renderCinemaHall()
             }
             EnvironmentMode.PASSTHROUGH -> {
-                renderPassthroughBackground(aspect)
+                // Rendered below via effectivePassthroughOpacity()
             }
+        }
+        val ptOpacity = effectivePassthroughOpacity()
+        if (ptOpacity > 0.005f) {
+            renderPassthroughBackground(
+                eyeAspect = aspect,
+                opacity = ptOpacity,
+                blendWithEnv = cfg.environmentMode != EnvironmentMode.PASSTHROUGH
+            )
         }
 
         // 2. Spatial Panels / VR180 / VR360 Screen
         renderSpatialPanels(eyeIndex, cfg)
+        renderPanelChrome(cfg)
 
         // 2b. Interactive 3D Objects, Air Drawing, Balloon Pop Game & Radial App Ring
         interactive3DObjects.render(eyeViewMatrix, projMatrix, elapsedSec)
@@ -388,9 +478,12 @@ class SpatialRenderer(
         balloonPopGame?.render(eyeViewMatrix, projMatrix, elapsedSec)
         radialAppRing.render(eyeViewMatrix, projMatrix)
 
-        // 3. Live Hand Skeletons + Laser + Gaze Reticle
+        // 3. Live Hand Skeletons + Laser + Gaze Reticle + Spatial HUDs
         renderHandSkeletons(aspect, cfg)
         renderReticleAndRay()
+        renderPassthroughDialHud()
+        renderPalmRecenterHud()
+        renderMicrogestureHud()
 
         GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
     }
@@ -424,10 +517,19 @@ class SpatialRenderer(
         mesh.draw()
     }
 
-    private fun renderPassthroughBackground(eyeAspect: Float) {
+    private fun renderPassthroughBackground(
+        eyeAspect: Float,
+        opacity: Float,
+        blendWithEnv: Boolean
+    ) {
         val shader = videoShader ?: return
         val quad = passthroughQuad ?: return
         GLES30.glDisable(GLES30.GL_DEPTH_TEST)
+        if (blendWithEnv) {
+            GLES30.glEnable(GLES30.GL_BLEND)
+            GLES30.glBlendColor(0f, 0f, 0f, opacity.coerceIn(0f, 1f))
+            GLES30.glBlendFunc(GLES30.GL_CONSTANT_ALPHA, GLES30.GL_ONE_MINUS_CONSTANT_ALPHA)
+        }
         GLES30.glUseProgram(shader.program)
 
         Matrix.setIdentityM(modelMatrix, 0)
@@ -452,13 +554,17 @@ class SpatialRenderer(
         GLES30.glUniformMatrix4fv(shader.uTexMatrix, 1, false, effectivePassthroughMatrix, 0)
         GLES30.glUniform1i(shader.uEyeIndex, 0)
         GLES30.glUniform1i(shader.uStereoMode, GlShaders.ExternalOESVideoShader.STEREO_MONO)
-        GLES30.glUniform1f(shader.uBrightness, passthroughController.dimmerAlpha)
+        GLES30.glUniform1f(shader.uBrightness, if (blendWithEnv) 1.0f else opacity.coerceIn(0f, 1f))
         GLES30.glUniform1f(shader.uBorderHighlight, 0f)
 
         GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
         GLES30.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, passthroughTexId)
         GLES30.glUniform1i(shader.uTexture, 0)
         quad.draw()
+        if (blendWithEnv) {
+            GLES30.glBlendFunc(GLES30.GL_SRC_ALPHA, GLES30.GL_ONE_MINUS_SRC_ALPHA)
+            GLES30.glDisable(GLES30.GL_BLEND)
+        }
         GLES30.glEnable(GLES30.GL_DEPTH_TEST)
     }
 
@@ -496,6 +602,22 @@ class SpatialRenderer(
         GLES30.glBindVertexArray(0)
     }
 
+    private fun initHudGlBuffers() {
+        val vaos = IntArray(1)
+        val vbos = IntArray(1)
+        GLES30.glGenVertexArrays(1, vaos, 0)
+        GLES30.glGenBuffers(1, vbos, 0)
+        hudVaoId = vaos[0]
+        hudVboId = vbos[0]
+
+        GLES30.glBindVertexArray(hudVaoId)
+        GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, hudVboId)
+        GLES30.glBufferData(GLES30.GL_ARRAY_BUFFER, hudVertArray.size * 4, null, GLES30.GL_DYNAMIC_DRAW)
+        GLES30.glEnableVertexAttribArray(0)
+        GLES30.glVertexAttribPointer(0, 3, GLES30.GL_FLOAT, false, 12, 0)
+        GLES30.glBindVertexArray(0)
+    }
+
     private fun renderHandSkeletons(eyeAspect: Float, cfg: VrConfig) {
         if (!cfg.showHandSkeleton) return
         val shader = handSkeletonShader ?: return
@@ -525,13 +647,16 @@ class SpatialRenderer(
         for (h in 0 until count) {
             var joints: FloatArray? = null
             var isRight = true
+            var conf = 1.0f
             synchronized(handLock) {
                 if (h < handCount) {
                     joints = handJoints[h]
                     isRight = handIsRight[h]
+                    conf = handConfidence[h]
                 }
             }
             val handPts = joints ?: continue
+            val confAlpha = ((conf - 0.30f) / 0.58f).coerceIn(0.25f, 1.0f)
 
             var vIdx = 0
             // 42 vertices for 21 bone segments
@@ -555,6 +680,7 @@ class SpatialRenderer(
             }
             // 2 vertices for hand laser from index tip (#8) to pointer cursor
             val idx8 = 8 * 3
+            val idx4 = 4 * 3
             val ix = (handPts[idx8] - 0.5f) * 2f * halfW
             val iy = (0.5f - handPts[idx8 + 1]) * 2f * halfH
             val iz = depth + handPts[idx8 + 2] * 0.3f
@@ -568,6 +694,27 @@ class SpatialRenderer(
             handVertArray[vIdx++] = targetY
             handVertArray[vIdx++] = -cursorDist
 
+            // 24 vertices (GL_LINE_LOOP) for pinch-distance closing ring at thumb-index midpoint
+            val pinchRatio = handPinchRatio
+            val showPinchRing = h == 0 && pinchRatio < 0.90f
+            val ringSegs = 24
+            if (showPinchRing) {
+                val tx = (handPts[idx4] - 0.5f) * 2f * halfW
+                val ty = (0.5f - handPts[idx4 + 1]) * 2f * halfH
+                val tz = depth + handPts[idx4 + 2] * 0.3f
+                val mx = (ix + tx) * 0.5f
+                val my = (iy + ty) * 0.5f
+                val mz = (iz + tz) * 0.5f
+                val tClose = ((pinchRatio - 0.36f) / (0.90f - 0.36f)).coerceIn(0f, 1f)
+                val ringRadius = 0.011f + tClose * 0.046f
+                for (s in 0 until ringSegs) {
+                    val ang = (2.0 * Math.PI * s / ringSegs).toFloat()
+                    handVertArray[vIdx++] = mx + cos(ang) * ringRadius
+                    handVertArray[vIdx++] = my + sin(ang) * ringRadius
+                    handVertArray[vIdx++] = mz
+                }
+            }
+
             handVertBuffer.clear()
             handVertBuffer.put(handVertArray, 0, vIdx)
             handVertBuffer.flip()
@@ -578,22 +725,31 @@ class SpatialRenderer(
             val g = if (isRight) 0.90f else 0.25f
             val bCol = if (isRight) 1.0f else 0.90f
 
-            // Draw bones
+            // Draw bones (confidence-interpolated opacity)
             GLES30.glUniform1i(shader.uIsPoint, 0)
-            GLES30.glUniform4f(shader.uColor, r, g, bCol, 0.85f)
+            GLES30.glUniform4f(shader.uColor, r, g, bCol, 0.85f * confAlpha)
             GLES30.glDrawArrays(GLES30.GL_LINES, 0, 42)
 
-            // Draw joints
+            // Draw joints (confidence-interpolated opacity)
             GLES30.glUniform1i(shader.uIsPoint, 1)
             GLES30.glUniform1f(shader.uPointSize, 16f)
-            GLES30.glUniform4f(shader.uColor, r, g, bCol, 0.98f)
+            GLES30.glUniform4f(shader.uColor, r, g, bCol, 0.98f * confAlpha)
             GLES30.glDrawArrays(GLES30.GL_POINTS, 42, 21)
 
-            // Draw laser ray from primary hand (#0)
+            // Draw laser ray + pinch closing ring from primary hand (#0)
             if (h == 0) {
                 GLES30.glUniform1i(shader.uIsPoint, 0)
-                GLES30.glUniform4f(shader.uColor, 0.35f, 0.94f, 1.0f, 0.72f)
+                GLES30.glUniform4f(shader.uColor, 0.35f, 0.94f, 1.0f, 0.72f * confAlpha)
                 GLES30.glDrawArrays(GLES30.GL_LINES, 63, 2)
+
+                if (showPinchRing) {
+                    val closeProgress = (1f - ((pinchRatio - 0.36f) / (0.90f - 0.36f)).coerceIn(0f, 1f))
+                    val pr = 0.35f + 0.65f * closeProgress
+                    val pg = 0.92f + 0.08f * closeProgress
+                    val pb = 1.0f
+                    GLES30.glUniform4f(shader.uColor, pr, pg, pb, (0.35f + 0.60f * closeProgress) * confAlpha)
+                    GLES30.glDrawArrays(GLES30.GL_LINE_LOOP, 65, ringSegs)
+                }
             }
         }
 
@@ -611,18 +767,25 @@ class SpatialRenderer(
 
         // Pass 1: Opaque panels
         for (panel in panels) {
-            if (!panel.visible || panel.oesTextureId == 0 || panel.isTransparent) continue
+            if (!panel.visible || panel.oesTextureId == 0 || panel.isTransparent || panel.opacity < 0.99f) continue
             drawSinglePanel(shader, panel, cfg)
         }
 
-        // Pass 2: Transparent panels (subtitles, glass UI)
+        // Pass 2: Transparent / semi-transparent panels (subtitles, glass UI, per-panel opacity 40%-99%)
         GLES30.glEnable(GLES30.GL_BLEND)
-        GLES30.glBlendFunc(GLES30.GL_SRC_ALPHA, GLES30.GL_ONE_MINUS_SRC_ALPHA)
         GLES30.glDepthMask(false)
         for (panel in panels) {
-            if (!panel.visible || panel.oesTextureId == 0 || !panel.isTransparent) continue
+            if (!panel.visible || panel.oesTextureId == 0) continue
+            if (!panel.isTransparent && panel.opacity >= 0.99f) continue
+            if (!panel.isTransparent) {
+                GLES30.glBlendColor(0f, 0f, 0f, panel.opacity.coerceIn(0.4f, 1.0f))
+                GLES30.glBlendFunc(GLES30.GL_CONSTANT_ALPHA, GLES30.GL_ONE_MINUS_CONSTANT_ALPHA)
+            } else {
+                GLES30.glBlendFunc(GLES30.GL_SRC_ALPHA, GLES30.GL_ONE_MINUS_SRC_ALPHA)
+            }
             drawSinglePanel(shader, panel, cfg)
         }
+        GLES30.glBlendFunc(GLES30.GL_SRC_ALPHA, GLES30.GL_ONE_MINUS_SRC_ALPHA)
         GLES30.glDepthMask(true)
         GLES30.glDisable(GLES30.GL_BLEND)
     }
@@ -659,8 +822,8 @@ class SpatialRenderer(
             } else {
                 effectiveStereoMode = panel.stereoMode
             }
-            panel.computeModelMatrix(modelMatrix)
             mesh = panel.getOrUpdateMesh()
+            panel.computeRenderMatrix(modelMatrix)
         }
 
         Matrix.multiplyMM(tempMatrix, 0, eyeViewMatrix, 0, modelMatrix, 0)
@@ -676,6 +839,465 @@ class SpatialRenderer(
         mesh.draw()
     }
 
+    private fun renderPanelChrome(cfg: VrConfig) {
+        val shader = handSkeletonShader ?: return
+        if (hudVaoId == 0 || hudVboId == 0) return
+
+        GLES30.glEnable(GLES30.GL_BLEND)
+        GLES30.glBlendFunc(GLES30.GL_SRC_ALPHA, GLES30.GL_ONE_MINUS_SRC_ALPHA)
+        GLES30.glDisable(GLES30.GL_DEPTH_TEST)
+        GLES30.glUseProgram(shader.program)
+        GLES30.glUniform1i(shader.uIsPoint, 0)
+        GLES30.glBindVertexArray(hudVaoId)
+        GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, hudVboId)
+
+        val metrics = FloatArray(4)
+        for (panel in panels) {
+            if (!panel.visible) continue
+            if (panel.id == "cinema_subtitles") continue
+            if (panel.id == PRIMARY_PANEL_ID &&
+                (cfg.projectionMode == ProjectionMode.VR_180 || cfg.projectionMode == ProjectionMode.VR_360)
+            ) continue
+
+            panel.computeModelMatrix(tmpLocalMat)
+            Matrix.multiplyMM(tempMatrix, 0, eyeViewMatrix, 0, tmpLocalMat, 0)
+            Matrix.multiplyMM(mvpMatrix, 0, projMatrix, 0, tempMatrix, 0)
+            GLES30.glUniformMatrix4fv(shader.uMvpMatrix, 1, false, mvpMatrix, 0)
+
+            val halfW = panel.widthM * 0.5f
+            val halfH = panel.heightM * 0.5f
+            val hovered = panel.hoveredChrome
+            val isPanelHovered = panel.borderHighlight > 0.05f || hovered != SpatialPanel.ChromeZone.NONE || grabbedPanel === panel
+
+            // 1. Bottom Grab Bar (glowing pill below every active panel)
+            val barHalfW = minOf(halfW * 0.65f, 0.34f).coerceAtLeast(0.14f)
+            val barY = -halfH - 0.075f
+            val barHalfH = 0.022f
+            val barSegs = if (panel.curvatureDeg > 1f) 8 else 1
+            var vIdx = 0
+            // Pill quad strip (2 triangles per segment)
+            for (s in 0 until barSegs) {
+                val x0 = -barHalfW + (2f * barHalfW * s / barSegs)
+                val x1 = -barHalfW + (2f * barHalfW * (s + 1) / barSegs)
+                vIdx = emitArcQuad(panel, x0, x1, barY - barHalfH, barY + barHalfH, vIdx)
+            }
+            val barVertCount = vIdx / 3
+            uploadHudVerts(vIdx)
+            val grabActive = hovered == SpatialPanel.ChromeZone.GRAB_BAR || grabbedPanel === panel
+            when {
+                panel.isLocked -> GLES30.glUniform4f(shader.uColor, 1.0f, 0.72f, 0.22f, if (grabActive) 0.90f else 0.48f)
+                grabActive -> GLES30.glUniform4f(shader.uColor, 0.55f, 0.97f, 1.0f, 0.95f)
+                isPanelHovered -> GLES30.glUniform4f(shader.uColor, 0.35f, 0.85f, 1.0f, 0.72f)
+                else -> GLES30.glUniform4f(shader.uColor, 0.35f, 0.78f, 0.96f, 0.38f)
+            }
+            GLES30.glDrawArrays(GLES30.GL_TRIANGLES, 0, barVertCount)
+
+            // 2. 4 Corner L-Brackets on hovered panels
+            if (isPanelHovered || panel.isResizing) {
+                val pad = 0.026f
+                val arm = minOf(0.11f, minOf(halfW, halfH) * 0.35f).coerceAtLeast(0.055f)
+                val corners = arrayOf(
+                    Triple(-halfW - pad, halfH + pad, SpatialPanel.ChromeZone.CORNER_TL),
+                    Triple(halfW + pad, halfH + pad, SpatialPanel.ChromeZone.CORNER_TR),
+                    Triple(-halfW - pad, -halfH - pad, SpatialPanel.ChromeZone.CORNER_BL),
+                    Triple(halfW + pad, -halfH - pad, SpatialPanel.ChromeZone.CORNER_BR)
+                )
+                GLES30.glLineWidth(6f)
+                for ((cx, cy, zone) in corners) {
+                    val sx = if (cx < 0f) 1f else -1f
+                    val sy = if (cy < 0f) 1f else -1f
+                    var cIdx = 0
+                    cIdx = emitArcLine(panel, cx, cy, cx + sx * arm, cy, cIdx)
+                    cIdx = emitArcLine(panel, cx, cy, cx, cy + sy * arm, cIdx)
+                    uploadHudVerts(cIdx)
+                    val activeCorner = hovered == zone || panel.isResizing
+                    if (activeCorner) {
+                        GLES30.glUniform4f(shader.uColor, 0.85f, 0.98f, 1.0f, 0.98f)
+                    } else {
+                        GLES30.glUniform4f(shader.uColor, 0.35f, 0.88f, 1.0f, 0.72f)
+                    }
+                    GLES30.glDrawArrays(GLES30.GL_LINES, 0, cIdx / 3)
+                }
+            }
+
+            // 3. Per-Panel Top Action Strip ([Lock], [Follow], [Opacity], [Theater], [Layout], [Close])
+            if (isPanelHovered || panel.isLocked || panel.followHead) {
+                panel.actionStripMetrics(metrics)
+                val btnW = metrics[0]
+                val gap = metrics[1]
+                val startX = metrics[2]
+                val centerY = metrics[3]
+                val btnHalfW = btnW * 0.48f
+                val btnHalfH = 0.044f
+                val step = btnW + gap
+
+                val zones = arrayOf(
+                    SpatialPanel.ChromeZone.ACTION_LOCK,
+                    SpatialPanel.ChromeZone.ACTION_FOLLOW,
+                    SpatialPanel.ChromeZone.ACTION_OPACITY,
+                    SpatialPanel.ChromeZone.ACTION_THEATER,
+                    SpatialPanel.ChromeZone.ACTION_LAYOUT,
+                    SpatialPanel.ChromeZone.ACTION_CLOSE
+                )
+
+                for (i in zones.indices) {
+                    val bx = startX + i * step
+                    val zone = zones[i]
+                    val isBtnHovered = hovered == zone
+
+                    // Button pill background
+                    var qIdx = emitArcQuad(panel, bx - btnHalfW, bx + btnHalfW, centerY - btnHalfH, centerY + btnHalfH, 0)
+                    uploadHudVerts(qIdx)
+                    when (zone) {
+                        SpatialPanel.ChromeZone.ACTION_LOCK -> {
+                            if (panel.isLocked) GLES30.glUniform4f(shader.uColor, 0.95f, 0.65f, 0.15f, if (isBtnHovered) 0.92f else 0.72f)
+                            else GLES30.glUniform4f(shader.uColor, 0.14f, 0.22f, 0.34f, if (isBtnHovered) 0.88f else 0.62f)
+                        }
+                        SpatialPanel.ChromeZone.ACTION_FOLLOW -> {
+                            if (panel.followHead) GLES30.glUniform4f(shader.uColor, 0.16f, 0.76f, 0.86f, if (isBtnHovered) 0.92f else 0.72f)
+                            else GLES30.glUniform4f(shader.uColor, 0.14f, 0.22f, 0.34f, if (isBtnHovered) 0.88f else 0.62f)
+                        }
+                        SpatialPanel.ChromeZone.ACTION_THEATER -> {
+                            if (isTheaterModeActive) GLES30.glUniform4f(shader.uColor, 0.52f, 0.34f, 0.92f, if (isBtnHovered) 0.92f else 0.75f)
+                            else GLES30.glUniform4f(shader.uColor, 0.14f, 0.22f, 0.34f, if (isBtnHovered) 0.88f else 0.62f)
+                        }
+                        SpatialPanel.ChromeZone.ACTION_LAYOUT -> {
+                            if (cfg.workspaceLayoutMode == WorkspaceLayoutMode.CURVED_CAROUSEL) {
+                                GLES30.glUniform4f(shader.uColor, 0.20f, 0.68f, 0.94f, if (isBtnHovered) 0.92f else 0.72f)
+                            } else {
+                                GLES30.glUniform4f(shader.uColor, 0.14f, 0.22f, 0.34f, if (isBtnHovered) 0.88f else 0.62f)
+                            }
+                        }
+                        SpatialPanel.ChromeZone.ACTION_CLOSE -> {
+                            GLES30.glUniform4f(shader.uColor, 0.78f, 0.22f, 0.26f, if (isBtnHovered) 0.95f else 0.68f)
+                        }
+                        else -> {
+                            GLES30.glUniform4f(shader.uColor, 0.14f, 0.22f, 0.34f, if (isBtnHovered) 0.88f else 0.62f)
+                        }
+                    }
+                    GLES30.glDrawArrays(GLES30.GL_TRIANGLES, 0, qIdx / 3)
+
+                    // Vector icon inside button
+                    val rIcon = minOf(btnHalfW, btnHalfH) * 0.56f
+                    var lIdx = 0
+                    when (zone) {
+                        SpatialPanel.ChromeZone.ACTION_LOCK -> {
+                            // Padlock body + shackle
+                            lIdx = emitArcBox(panel, bx, centerY - rIcon * 0.25f, rIcon * 0.75f, rIcon * 0.55f, lIdx)
+                            lIdx = emitArcLine(panel, bx - rIcon * 0.45f, centerY + rIcon * 0.3f, bx - rIcon * 0.45f, centerY + rIcon * 0.85f, lIdx)
+                            lIdx = emitArcLine(panel, bx - rIcon * 0.45f, centerY + rIcon * 0.85f, bx + rIcon * 0.45f, centerY + rIcon * 0.85f, lIdx)
+                            lIdx = emitArcLine(panel, bx + rIcon * 0.45f, centerY + rIcon * 0.85f, bx + rIcon * 0.45f, centerY + rIcon * 0.3f, lIdx)
+                        }
+                        SpatialPanel.ChromeZone.ACTION_FOLLOW -> {
+                            // Target / Gaze crosshair + diamond
+                            lIdx = emitArcLine(panel, bx - rIcon, centerY, bx + rIcon, centerY, lIdx)
+                            lIdx = emitArcLine(panel, bx, centerY - rIcon, bx, centerY + rIcon, lIdx)
+                            lIdx = emitArcBox(panel, bx, centerY, rIcon * 0.55f, rIcon * 0.55f, lIdx)
+                        }
+                        SpatialPanel.ChromeZone.ACTION_OPACITY -> {
+                            // Outer box + fill proportional to panel.opacity (40%..100%)
+                            lIdx = emitArcBox(panel, bx, centerY, rIcon * 0.85f, rIcon * 0.70f, lIdx)
+                            val fillW = rIcon * 1.50f * panel.opacity.coerceIn(0.4f, 1.0f)
+                            val xLeft = bx - rIcon * 0.75f
+                            lIdx = emitArcLine(panel, xLeft, centerY, xLeft + fillW, centerY, lIdx)
+                            lIdx = emitArcLine(panel, xLeft, centerY + rIcon * 0.3f, xLeft + fillW, centerY + rIcon * 0.3f, lIdx)
+                            lIdx = emitArcLine(panel, xLeft, centerY - rIcon * 0.3f, xLeft + fillW, centerY - rIcon * 0.3f, lIdx)
+                        }
+                        SpatialPanel.ChromeZone.ACTION_THEATER -> {
+                            // Widescreen cinema frame
+                            lIdx = emitArcBox(panel, bx, centerY, rIcon * 1.05f, rIcon * 0.65f, lIdx)
+                            lIdx = emitArcLine(panel, bx - rIcon * 0.45f, centerY, bx + rIcon * 0.45f, centerY, lIdx)
+                        }
+                        SpatialPanel.ChromeZone.ACTION_LAYOUT -> {
+                            // 3-panel carousel / float icon
+                            lIdx = emitArcBox(panel, bx, centerY, rIcon * 0.32f, rIcon * 0.68f, lIdx)
+                            lIdx = emitArcLine(panel, bx - rIcon * 0.85f, centerY - rIcon * 0.55f, bx - rIcon * 0.85f, centerY + rIcon * 0.55f, lIdx)
+                            lIdx = emitArcLine(panel, bx + rIcon * 0.85f, centerY - rIcon * 0.55f, bx + rIcon * 0.85f, centerY + rIcon * 0.55f, lIdx)
+                        }
+                        SpatialPanel.ChromeZone.ACTION_CLOSE -> {
+                            // X mark
+                            lIdx = emitArcLine(panel, bx - rIcon * 0.65f, centerY - rIcon * 0.65f, bx + rIcon * 0.65f, centerY + rIcon * 0.65f, lIdx)
+                            lIdx = emitArcLine(panel, bx - rIcon * 0.65f, centerY + rIcon * 0.65f, bx + rIcon * 0.65f, centerY - rIcon * 0.65f, lIdx)
+                        }
+                        else -> Unit
+                    }
+                    if (lIdx > 0) {
+                        uploadHudVerts(lIdx)
+                        GLES30.glLineWidth(4.5f)
+                        GLES30.glUniform4f(shader.uColor, 0.96f, 0.99f, 1.0f, if (isBtnHovered) 1.0f else 0.88f)
+                        GLES30.glDrawArrays(GLES30.GL_LINES, 0, lIdx / 3)
+                    }
+                }
+            }
+        }
+
+        GLES30.glBindVertexArray(0)
+        GLES30.glEnable(GLES30.GL_DEPTH_TEST)
+        GLES30.glDisable(GLES30.GL_BLEND)
+    }
+
+    private fun renderPassthroughDialHud() {
+        val now = System.currentTimeMillis()
+        val elapsed = now - passthroughDialLastUpdateMs
+        if (!passthroughDialHolding && (passthroughDialLastUpdateMs == 0L || elapsed > 1200L)) return
+
+        val fadeAlpha = if (passthroughDialHolding || elapsed < 800L) {
+            1.0f
+        } else {
+            (1.0f - (elapsed - 800L) / 400f).coerceIn(0f, 1f)
+        }
+        if (fadeAlpha <= 0.02f) return
+
+        val rShader = reticleShader ?: return
+        val rQuad = reticleQuad ?: return
+        val hShader = handSkeletonShader ?: return
+
+        GLES30.glEnable(GLES30.GL_BLEND)
+        GLES30.glBlendFunc(GLES30.GL_SRC_ALPHA, GLES30.GL_ONE_MINUS_SRC_ALPHA)
+        GLES30.glDisable(GLES30.GL_DEPTH_TEST)
+
+        // 1. Circular arc ring in head space
+        GLES30.glUseProgram(rShader.program)
+        Matrix.setIdentityM(modelMatrix, 0)
+        Matrix.translateM(modelMatrix, 0, 0f, -0.09f, -1.42f)
+        Matrix.scaleM(modelMatrix, 0, 4.4f, 4.4f, 1f)
+        Matrix.multiplyMM(mvpMatrix, 0, projMatrix, 0, modelMatrix, 0)
+        GLES30.glUniformMatrix4fv(rShader.uMvpMatrix, 1, false, mvpMatrix, 0)
+        GLES30.glUniform1i(rShader.uIsRay, 0)
+        GLES30.glUniform1f(rShader.uProgress, passthroughDialValue.coerceIn(0f, 1f))
+        GLES30.glUniform4f(rShader.uColor, 0.30f, 0.92f, 1.0f, 0.92f * fadeAlpha)
+        rQuad.draw()
+
+        // 2. Percentage 7-segment digits + outer dial ticks
+        if (hudVaoId != 0 && hudVboId != 0) {
+            GLES30.glUseProgram(hShader.program)
+            Matrix.setIdentityM(modelMatrix, 0)
+            Matrix.translateM(modelMatrix, 0, 0f, -0.09f, -1.41f)
+            Matrix.multiplyMM(mvpMatrix, 0, projMatrix, 0, modelMatrix, 0)
+            GLES30.glUniformMatrix4fv(hShader.uMvpMatrix, 1, false, mvpMatrix, 0)
+            GLES30.glUniform1i(hShader.uIsPoint, 0)
+            GLES30.glBindVertexArray(hudVaoId)
+            GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, hudVboId)
+
+            var idx = 0
+            // 10 dial tick marks around ring
+            val tickR1 = 0.118f
+            val tickR2 = 0.132f
+            for (t in 0 until 10) {
+                val ang = (Math.PI * 0.5 - (2.0 * Math.PI * t / 10.0)).toFloat()
+                val ca = cos(ang)
+                val sa = sin(ang)
+                idx = emitHudLine(ca * tickR1, sa * tickR1, 0f, ca * tickR2, sa * tickR2, 0f, idx)
+            }
+            // Percentage integer digits (0..100%)
+            val pct = (passthroughDialValue * 100f).roundToInt().coerceIn(0, 100)
+            val text = "$pct%"
+            val charW = 0.024f
+            val charH = 0.040f
+            val spacing = 0.032f
+            val startX = -((text.length - 1) * spacing) * 0.5f
+            for (ci in text.indices) {
+                val cx = startX + ci * spacing
+                idx = emitVectorChar(text[ci], cx, 0f, charW, charH, idx)
+            }
+            uploadHudVerts(idx)
+            GLES30.glLineWidth(4.5f)
+            GLES30.glUniform4f(hShader.uColor, 0.94f, 0.99f, 1.0f, 0.95f * fadeAlpha)
+            GLES30.glDrawArrays(GLES30.GL_LINES, 0, idx / 3)
+            GLES30.glBindVertexArray(0)
+        }
+
+        GLES30.glEnable(GLES30.GL_DEPTH_TEST)
+        GLES30.glDisable(GLES30.GL_BLEND)
+    }
+
+    private fun renderPalmRecenterHud() {
+        val active: Boolean
+        val prog: Float
+        val px: Float
+        val py: Float
+        val pz: Float
+        synchronized(overlayLock) {
+            active = palmRecenterActive
+            prog = palmRecenterProgress
+            px = palmRecenterPos[0]
+            py = palmRecenterPos[1]
+            pz = palmRecenterPos[2]
+        }
+        if (!active) return
+        val shader = reticleShader ?: return
+        val quad = reticleQuad ?: return
+
+        GLES30.glEnable(GLES30.GL_BLEND)
+        GLES30.glBlendFunc(GLES30.GL_SRC_ALPHA, GLES30.GL_ONE_MINUS_SRC_ALPHA)
+        GLES30.glDisable(GLES30.GL_DEPTH_TEST)
+        GLES30.glUseProgram(shader.program)
+
+        Matrix.setIdentityM(modelMatrix, 0)
+        Matrix.translateM(modelMatrix, 0, px, py, pz)
+        // Cancel head rotation so ring billboards cleanly toward user
+        val hv = headViewMatrix
+        tempMatrix[0] = hv[0]; tempMatrix[1] = hv[4]; tempMatrix[2] = hv[8]; tempMatrix[3] = 0f
+        tempMatrix[4] = hv[1]; tempMatrix[5] = hv[5]; tempMatrix[6] = hv[9]; tempMatrix[7] = 0f
+        tempMatrix[8] = hv[2]; tempMatrix[9] = hv[6]; tempMatrix[10] = hv[10]; tempMatrix[11] = 0f
+        tempMatrix[12] = 0f; tempMatrix[13] = 0f; tempMatrix[14] = 0f; tempMatrix[15] = 1f
+        Matrix.multiplyMM(billboardMatrix, 0, modelMatrix, 0, tempMatrix, 0)
+        Matrix.scaleM(billboardMatrix, 0, 3.6f, 3.6f, 1f)
+        Matrix.multiplyMM(tempMatrix, 0, eyeViewMatrix, 0, billboardMatrix, 0)
+        Matrix.multiplyMM(mvpMatrix, 0, projMatrix, 0, tempMatrix, 0)
+
+        GLES30.glUniformMatrix4fv(shader.uMvpMatrix, 1, false, mvpMatrix, 0)
+        GLES30.glUniform1i(shader.uIsRay, 0)
+        GLES30.glUniform1f(shader.uProgress, prog)
+        GLES30.glUniform4f(shader.uColor, 0.25f, 0.96f, 0.72f, 0.96f)
+        quad.draw()
+
+        GLES30.glEnable(GLES30.GL_DEPTH_TEST)
+        GLES30.glDisable(GLES30.GL_BLEND)
+    }
+
+    private fun renderMicrogestureHud() {
+        val active: Boolean
+        val dirOrd: Int
+        val px: Float
+        val py: Float
+        val pz: Float
+        synchronized(overlayLock) {
+            active = microHudActive
+            dirOrd = microHudDir
+            px = microHudPos[0]
+            py = microHudPos[1]
+            pz = microHudPos[2]
+        }
+        if (!active || hudVaoId == 0 || hudVboId == 0) return
+        val shader = handSkeletonShader ?: return
+
+        GLES30.glEnable(GLES30.GL_BLEND)
+        GLES30.glBlendFunc(GLES30.GL_SRC_ALPHA, GLES30.GL_ONE_MINUS_SRC_ALPHA)
+        GLES30.glDisable(GLES30.GL_DEPTH_TEST)
+        GLES30.glUseProgram(shader.program)
+        GLES30.glUniform1i(shader.uIsPoint, 0)
+        GLES30.glBindVertexArray(hudVaoId)
+        GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, hudVboId)
+
+        Matrix.setIdentityM(modelMatrix, 0)
+        Matrix.translateM(modelMatrix, 0, px, py + 0.08f, pz)
+        Matrix.multiplyMM(tempMatrix, 0, eyeViewMatrix, 0, modelMatrix, 0)
+        Matrix.multiplyMM(mvpMatrix, 0, projMatrix, 0, tempMatrix, 0)
+        GLES30.glUniformMatrix4fv(shader.uMvpMatrix, 1, false, mvpMatrix, 0)
+
+        // Draw 4 subtle directional chevrons (1=LEFT, 2=RIGHT, 3=UP, 4=DOWN)
+        val r = 0.055f
+        val chev = 0.018f
+        val dirs = arrayOf(
+            floatArrayOf(-r, 0f, -r + chev, chev, -r + chev, -chev), // LEFT
+            floatArrayOf(r, 0f, r - chev, chev, r - chev, -chev),     // RIGHT
+            floatArrayOf(0f, r, -chev, r - chev, chev, r - chev),     // UP
+            floatArrayOf(0f, -r, -chev, -r + chev, chev, -r + chev)   // DOWN
+        )
+        GLES30.glLineWidth(5f)
+        for (i in dirs.indices) {
+            val d = dirs[i]
+            var idx = 0
+            idx = emitHudLine(d[0], d[1], 0f, d[2], d[3], 0f, idx)
+            idx = emitHudLine(d[0], d[1], 0f, d[4], d[5], 0f, idx)
+            uploadHudVerts(idx)
+            val isHighlighted = (dirOrd == i + 1)
+            if (isHighlighted) {
+                GLES30.glUniform4f(shader.uColor, 1.0f, 0.88f, 0.25f, 0.98f)
+            } else {
+                GLES30.glUniform4f(shader.uColor, 0.35f, 0.90f, 1.0f, 0.52f)
+            }
+            GLES30.glDrawArrays(GLES30.GL_LINES, 0, idx / 3)
+        }
+
+        GLES30.glBindVertexArray(0)
+        GLES30.glEnable(GLES30.GL_DEPTH_TEST)
+        GLES30.glDisable(GLES30.GL_BLEND)
+    }
+
+    private fun emitArcQuad(panel: SpatialPanel, x0: Float, x1: Float, y0: Float, y1: Float, startIdx: Int): Int {
+        var idx = startIdx
+        panel.localArcTo3D(x0, y0, tmpArcPt); val x00 = tmpArcPt[0]; val y00 = tmpArcPt[1]; val z00 = tmpArcPt[2]
+        panel.localArcTo3D(x1, y0, tmpArcPt); val x10 = tmpArcPt[0]; val y10 = tmpArcPt[1]; val z10 = tmpArcPt[2]
+        panel.localArcTo3D(x1, y1, tmpArcPt); val x11 = tmpArcPt[0]; val y11 = tmpArcPt[1]; val z11 = tmpArcPt[2]
+        panel.localArcTo3D(x0, y1, tmpArcPt); val x01 = tmpArcPt[0]; val y01 = tmpArcPt[1]; val z01 = tmpArcPt[2]
+        hudVertArray[idx++] = x00; hudVertArray[idx++] = y00; hudVertArray[idx++] = z00
+        hudVertArray[idx++] = x10; hudVertArray[idx++] = y10; hudVertArray[idx++] = z10
+        hudVertArray[idx++] = x11; hudVertArray[idx++] = y11; hudVertArray[idx++] = z11
+        hudVertArray[idx++] = x00; hudVertArray[idx++] = y00; hudVertArray[idx++] = z00
+        hudVertArray[idx++] = x11; hudVertArray[idx++] = y11; hudVertArray[idx++] = z11
+        hudVertArray[idx++] = x01; hudVertArray[idx++] = y01; hudVertArray[idx++] = z01
+        return idx
+    }
+
+    private fun emitArcLine(panel: SpatialPanel, x0: Float, y0: Float, x1: Float, y1: Float, startIdx: Int): Int {
+        var idx = startIdx
+        panel.localArcTo3D(x0, y0, tmpArcPt)
+        hudVertArray[idx++] = tmpArcPt[0]; hudVertArray[idx++] = tmpArcPt[1]; hudVertArray[idx++] = tmpArcPt[2]
+        panel.localArcTo3D(x1, y1, tmpArcPt)
+        hudVertArray[idx++] = tmpArcPt[0]; hudVertArray[idx++] = tmpArcPt[1]; hudVertArray[idx++] = tmpArcPt[2]
+        return idx
+    }
+
+    private fun emitArcBox(panel: SpatialPanel, cx: Float, cy: Float, rx: Float, ry: Float, startIdx: Int): Int {
+        var idx = startIdx
+        idx = emitArcLine(panel, cx - rx, cy - ry, cx + rx, cy - ry, idx)
+        idx = emitArcLine(panel, cx + rx, cy - ry, cx + rx, cy + ry, idx)
+        idx = emitArcLine(panel, cx + rx, cy + ry, cx - rx, cy + ry, idx)
+        idx = emitArcLine(panel, cx - rx, cy + ry, cx - rx, cy - ry, idx)
+        return idx
+    }
+
+    private fun emitHudLine(x0: Float, y0: Float, z0: Float, x1: Float, y1: Float, z1: Float, startIdx: Int): Int {
+        var idx = startIdx
+        hudVertArray[idx++] = x0; hudVertArray[idx++] = y0; hudVertArray[idx++] = z0
+        hudVertArray[idx++] = x1; hudVertArray[idx++] = y1; hudVertArray[idx++] = z1
+        return idx
+    }
+
+    private fun emitVectorChar(ch: Char, cx: Float, cy: Float, w: Float, h: Float, startIdx: Int): Int {
+        var idx = startIdx
+        val hw = w * 0.5f
+        val hh = h * 0.5f
+        if (ch == '%') {
+            idx = emitHudLine(cx - hw, cy - hh, 0f, cx + hw, cy + hh, 0f, idx)
+            idx = emitHudLine(cx - hw, cy + hh, 0f, cx - hw * 0.3f, cy + hh * 0.5f, 0f, idx)
+            idx = emitHudLine(cx + hw * 0.3f, cy - hh * 0.5f, 0f, cx + hw, cy - hh, 0f, idx)
+            return idx
+        }
+        // 7-segment bitmask: a(top)=1, b(tr)=2, c(br)=4, d(bot)=8, e(bl)=16, f(tl)=32, g(mid)=64
+        val mask = when (ch) {
+            '0' -> 0b0111111
+            '1' -> 0b0000110
+            '2' -> 0b1011011
+            '3' -> 0b1001111
+            '4' -> 0b1100110
+            '5' -> 0b1101101
+            '6' -> 0b1111101
+            '7' -> 0b0000111
+            '8' -> 0b1111111
+            '9' -> 0b1101111
+            else -> 0
+        }
+        if ((mask and 1) != 0) idx = emitHudLine(cx - hw, cy + hh, 0f, cx + hw, cy + hh, 0f, idx)
+        if ((mask and 2) != 0) idx = emitHudLine(cx + hw, cy + hh, 0f, cx + hw, cy, 0f, idx)
+        if ((mask and 4) != 0) idx = emitHudLine(cx + hw, cy, 0f, cx + hw, cy - hh, 0f, idx)
+        if ((mask and 8) != 0) idx = emitHudLine(cx - hw, cy - hh, 0f, cx + hw, cy - hh, 0f, idx)
+        if ((mask and 16) != 0) idx = emitHudLine(cx - hw, cy, 0f, cx - hw, cy - hh, 0f, idx)
+        if ((mask and 32) != 0) idx = emitHudLine(cx - hw, cy + hh, 0f, cx - hw, cy, 0f, idx)
+        if ((mask and 64) != 0) idx = emitHudLine(cx - hw, cy, 0f, cx + hw, cy, 0f, idx)
+        return idx
+    }
+
+    private fun uploadHudVerts(floatCount: Int) {
+        if (floatCount <= 0) return
+        hudVertBuffer.clear()
+        hudVertBuffer.put(hudVertArray, 0, floatCount)
+        hudVertBuffer.flip()
+        GLES30.glBufferSubData(GLES30.GL_ARRAY_BUFFER, 0, floatCount * 4, hudVertBuffer)
+    }
+
     private fun renderReticleAndRay() {
         val shader = reticleShader ?: return
         val rQuad = reticleQuad ?: return
@@ -684,6 +1306,9 @@ class SpatialRenderer(
         GLES30.glDisable(GLES30.GL_DEPTH_TEST)
 
         GLES30.glUseProgram(shader.program)
+        val primaryConfAlpha = if (showHandRay) {
+            synchronized(handLock) { ((handConfidence[0] - 0.30f) / 0.58f).coerceIn(0.28f, 1.0f) }
+        } else 1.0f
 
         if (showHandRay && rayMesh != null) {
             Matrix.setIdentityM(modelMatrix, 0)
@@ -693,20 +1318,28 @@ class SpatialRenderer(
             GLES30.glUniformMatrix4fv(shader.uMvpMatrix, 1, false, mvpMatrix, 0)
             GLES30.glUniform1i(shader.uIsRay, 1)
             GLES30.glUniform1f(shader.uProgress, 0f)
-            GLES30.glUniform4f(shader.uColor, 0.35f, 0.85f, 1.0f, 0.8f)
+            GLES30.glUniform4f(shader.uColor, 0.35f, 0.85f, 1.0f, 0.8f * primaryConfAlpha)
             rayMesh!!.draw()
         }
 
-        // Reticle at active pointer ray in head space
+        // Reticle at active pointer ray in head space (pinch-proximity glow)
+        val prePinchBoost = if (showHandRay && handPinchRatio < 0.48f) 1f else 0f
         Matrix.setIdentityM(modelMatrix, 0)
         Matrix.rotateM(modelMatrix, 0, -cursorYawOffsetDeg, 0f, 1f, 0f)
         Matrix.rotateM(modelMatrix, 0, cursorPitchOffsetDeg, 1f, 0f, 0f)
         Matrix.translateM(modelMatrix, 0, 0f, 0f, -2.0f)
+        Matrix.scaleM(modelMatrix, 0, 1f - 0.18f * prePinchBoost, 1f - 0.18f * prePinchBoost, 1f)
         Matrix.multiplyMM(mvpMatrix, 0, projMatrix, 0, modelMatrix, 0)
         GLES30.glUniformMatrix4fv(shader.uMvpMatrix, 1, false, mvpMatrix, 0)
         GLES30.glUniform1i(shader.uIsRay, 0)
         GLES30.glUniform1f(shader.uProgress, gazeDwellProgress)
-        GLES30.glUniform4f(shader.uColor, 0.35f, 0.94f, 1.0f, 0.95f)
+        GLES30.glUniform4f(
+            shader.uColor,
+            0.35f + 0.55f * prePinchBoost,
+            0.94f + 0.06f * prePinchBoost,
+            1.0f,
+            0.95f * primaryConfAlpha
+        )
         rQuad.draw()
 
         GLES30.glEnable(GLES30.GL_DEPTH_TEST)
@@ -925,17 +1558,21 @@ class SpatialRenderer(
         joints0: FloatArray?,
         isRight0: Boolean,
         joints1: FloatArray?,
-        isRight1: Boolean
+        isRight1: Boolean,
+        confidence0: Float = 1.0f,
+        confidence1: Float = 1.0f
     ) {
         synchronized(handLock) {
             handCount = count.coerceIn(0, 2)
             if (handCount >= 1 && joints0 != null) {
                 System.arraycopy(joints0, 0, handJoints[0], 0, 63)
                 handIsRight[0] = isRight0
+                handConfidence[0] = confidence0.coerceIn(0.1f, 1.0f)
             }
             if (handCount >= 2 && joints1 != null) {
                 System.arraycopy(joints1, 0, handJoints[1], 0, 63)
                 handIsRight[1] = isRight1
+                handConfidence[1] = confidence1.coerceIn(0.1f, 1.0f)
             }
         }
     }
@@ -943,6 +1580,60 @@ class SpatialRenderer(
     fun clearHandSkeleton() {
         synchronized(handLock) {
             handCount = 0
+        }
+    }
+
+    fun updatePalmRecenterHud(active: Boolean, progress: Float, wx: Float, wy: Float, wz: Float) {
+        synchronized(overlayLock) {
+            palmRecenterActive = active
+            palmRecenterProgress = progress.coerceIn(0f, 1f)
+            palmRecenterPos[0] = wx
+            palmRecenterPos[1] = wy
+            palmRecenterPos[2] = wz
+        }
+    }
+
+    fun updateMicrogestureHud(active: Boolean, dirOrdinal: Int, wx: Float, wy: Float, wz: Float) {
+        synchronized(overlayLock) {
+            microHudActive = active
+            microHudDir = dirOrdinal
+            microHudPos[0] = wx
+            microHudPos[1] = wy
+            microHudPos[2] = wz
+        }
+    }
+
+    fun effectivePassthroughOpacity(): Float {
+        if (isQuickPeekActive) return passthroughController.dimmerAlpha
+        return if (config.environmentMode == EnvironmentMode.PASSTHROUGH) {
+            config.passthroughDimmer
+        } else {
+            config.passthroughOverlayOpacity
+        }
+    }
+
+    fun isPassthroughFeedNeeded(): Boolean =
+        isQuickPeekActive || effectivePassthroughOpacity() > 0.005f
+
+    fun adjustPassthroughVisibility(delta: Float, holding: Boolean = false): Float {
+        val current = effectivePassthroughOpacity()
+        val next = (current + delta).coerceIn(0f, 1f)
+        val nextCfg = if (config.environmentMode == EnvironmentMode.PASSTHROUGH) {
+            config.copy(passthroughDimmer = next)
+        } else {
+            config.copy(passthroughOverlayOpacity = next)
+        }
+        updateConfig(nextCfg)
+        passthroughDialValue = next
+        passthroughDialLastUpdateMs = System.currentTimeMillis()
+        passthroughDialHolding = holding
+        return next
+    }
+
+    fun setPassthroughDialHolding(holding: Boolean) {
+        passthroughDialHolding = holding
+        if (!holding) {
+            passthroughDialLastUpdateMs = System.currentTimeMillis()
         }
     }
 
@@ -1186,6 +1877,106 @@ class SpatialRenderer(
 
     fun getPanel(id: String): SpatialPanel? = panels.firstOrNull { it.id == id }
 
+    fun adjustMusicVolume(raise: Boolean) {
+        val am = context.getSystemService(Context.AUDIO_SERVICE) as? android.media.AudioManager ?: return
+        am.adjustStreamVolume(
+            android.media.AudioManager.STREAM_MUSIC,
+            if (raise) android.media.AudioManager.ADJUST_RAISE else android.media.AudioManager.ADJUST_LOWER,
+            android.media.AudioManager.FLAG_SHOW_UI
+        )
+    }
+
+    fun toggleMicrogestures(): Boolean {
+        val next = !config.microgesturesEnabled
+        updateConfig(config.copy(microgesturesEnabled = next))
+        return next
+    }
+
+    fun raycastChrome(
+        rayOrigin: FloatArray,
+        rayDir: FloatArray,
+        xyScratch: FloatArray = FloatArray(2)
+    ): Pair<SpatialPanel, SpatialPanel.ChromeZone>? {
+        if (interactionMode != InteractionMode.UI) return null
+        var bestPanel: SpatialPanel? = null
+        var bestZone = SpatialPanel.ChromeZone.NONE
+        var bestDist = Float.MAX_VALUE
+        for (panel in panels) {
+            if (!panel.visible || panel.id == "cinema_subtitles") continue
+            if (panel.id == PRIMARY_PANEL_ID &&
+                (config.projectionMode == ProjectionMode.VR_180 || config.projectionMode == ProjectionMode.VR_360)
+            ) continue
+            val zone = panel.intersectChromeRay(rayOrigin, rayDir, xyScratch)
+            if (zone != SpatialPanel.ChromeZone.NONE && panel.distanceM < bestDist) {
+                bestDist = panel.distanceM
+                bestPanel = panel
+                bestZone = zone
+            }
+        }
+        return if (bestPanel != null) bestPanel to bestZone else null
+    }
+
+    fun toggleWorkspaceLayoutMode(): WorkspaceLayoutMode {
+        val nextMode = if (config.workspaceLayoutMode == WorkspaceLayoutMode.CURVED_CAROUSEL) {
+            WorkspaceLayoutMode.FREE_FLOAT
+        } else {
+            WorkspaceLayoutMode.CURVED_CAROUSEL
+        }
+        updateConfig(config.copy(workspaceLayoutMode = nextMode))
+        if (nextMode == WorkspaceLayoutMode.CURVED_CAROUSEL) {
+            applyCurvedCarouselLayout(centerAroundHead = true)
+        }
+        return nextMode
+    }
+
+    fun applyCurvedCarouselLayout(centerAroundHead: Boolean = false) {
+        val movable = panels.filter {
+            it.visible &&
+                !it.isLocked &&
+                it.id != "spatial_dock" &&
+                it.id != "cinema_subtitles" &&
+                it.id != AirDrawingSystem.TOOLBAR_PANEL_ID &&
+                it.id != BalloonPopGame.HUD_PANEL_ID
+        }.take(4)
+        if (movable.isEmpty()) return
+
+        val dir = FloatArray(3)
+        orientationTracker.getForwardRay(dir)
+        val centerYaw = if (centerAroundHead) {
+            Math.toDegrees(atan2(dir[0].toDouble(), -dir[2].toDouble())).toFloat()
+        } else {
+            movable.map { it.yawDeg }.average().toFloat()
+        }
+        val centerPitch = Math.toDegrees(asin(dir[1].coerceIn(-0.95f, 0.95f).toDouble())).toFloat()
+            .coerceIn(-35f, 35f)
+
+        val sorted = movable.sortedBy {
+            if (it.id == PRIMARY_PANEL_ID) -1000f else it.yawDeg
+        }
+        val arcDist = sorted.firstOrNull { it.id == PRIMARY_PANEL_ID }?.distanceM ?: 2.35f
+        val gapDeg = 5.0f
+        val halfAngles = sorted.map { p ->
+            val halfSpan = atan2(p.widthM * 0.5f, arcDist.coerceAtLeast(0.8f))
+            (halfSpan * 180f / Math.PI.toFloat()).coerceAtLeast(4f)
+        }
+        val totalDeg = halfAngles.sum() * 2f + gapDeg * (sorted.size - 1).coerceAtLeast(0)
+        var cursorYaw = centerYaw - totalDeg * 0.5f
+
+        for (i in sorted.indices) {
+            val p = sorted[i]
+            val ha = halfAngles[i]
+            p.yawDeg = cursorYaw + ha
+            p.pitchDeg = centerPitch
+            if (p.id == PRIMARY_PANEL_ID) {
+                primaryTiltDeg = centerPitch
+            } else {
+                p.distanceM = arcDist
+                p.curvatureDeg = 28f
+            }
+            cursorYaw += ha * 2f + gapDeg
+        }
+    }
+
     fun raycastClosestPanel(
         rayOrigin: FloatArray,
         rayDir: FloatArray,
@@ -1258,11 +2049,49 @@ class SpatialRenderer(
     }
 
     fun syncPassthroughPowerState() {
-        if (config.environmentMode == EnvironmentMode.PASSTHROUGH) {
-            passthroughController.resume()
-        } else {
-            passthroughController.pause()
+        val needed = isPassthroughFeedNeeded()
+        val alpha = effectivePassthroughOpacity()
+        if (!isCameraXPassthroughActive) {
+            passthroughController.setVisibilityAndPower(
+                alpha = alpha,
+                shouldKeepAwake = needed,
+                autoSleepDelayMs = 1200L
+            )
         }
+        if (needed != lastPassthroughFeedNeeded) {
+            lastPassthroughFeedNeeded = needed
+            onPassthroughFeedRequirementChanged?.invoke()
+        }
+    }
+
+    private fun computeActivePointerRay(baseDir: FloatArray, outDir: FloatArray) {
+        val yawOff = cursorYawOffsetDeg
+        val pitchOff = cursorPitchOffsetDeg
+        if (abs(yawOff) < 0.05f && abs(pitchOff) < 0.05f) {
+            outDir[0] = baseDir[0]; outDir[1] = baseDir[1]; outDir[2] = baseDir[2]
+            return
+        }
+        val rot = tmpLocalMat
+        Matrix.setIdentityM(rot, 0)
+        Matrix.rotateM(rot, 0, -yawOff, 0f, 1f, 0f)
+        Matrix.rotateM(rot, 0, pitchOff, 1f, 0f, 0f)
+        tmpVec4In[0] = baseDir[0]; tmpVec4In[1] = baseDir[1]; tmpVec4In[2] = baseDir[2]; tmpVec4In[3] = 0f
+        Matrix.multiplyMV(tmpVec4Out, 0, rot, 0, tmpVec4In, 0)
+        outDir[0] = tmpVec4Out[0]; outDir[1] = tmpVec4Out[1]; outDir[2] = tmpVec4Out[2]
+    }
+
+    private fun shortestAngleDeltaDeg(fromDeg: Float, toDeg: Float): Float {
+        var d = (toDeg - fromDeg) % 360f
+        if (d > 180f) d -= 360f
+        if (d < -180f) d += 360f
+        return d
+    }
+
+    private fun normalizeAngleDeg(deg: Float): Float {
+        var a = deg % 360f
+        if (a > 180f) a -= 360f
+        if (a < -180f) a += 360f
+        return a
     }
 
     fun releaseGl() {
@@ -1302,8 +2131,12 @@ class SpatialRenderer(
         handSkeletonShader?.release(); handSkeletonShader = null
         if (handVaoId != 0) GLES30.glDeleteVertexArrays(1, intArrayOf(handVaoId), 0)
         if (handVboId != 0) GLES30.glDeleteBuffers(1, intArrayOf(handVboId), 0)
+        if (hudVaoId != 0) GLES30.glDeleteVertexArrays(1, intArrayOf(hudVaoId), 0)
+        if (hudVboId != 0) GLES30.glDeleteBuffers(1, intArrayOf(hudVboId), 0)
         handVaoId = 0
         handVboId = 0
+        hudVaoId = 0
+        hudVboId = 0
     }
 
     private class EyeFbo(

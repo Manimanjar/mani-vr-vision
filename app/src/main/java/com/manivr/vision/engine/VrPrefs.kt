@@ -9,7 +9,10 @@ data class PanelLayoutState(
     val distanceM: Float,
     val widthM: Float,
     val heightM: Float,
-    val visible: Boolean
+    val visible: Boolean,
+    val isLocked: Boolean = false,
+    val followHead: Boolean = false,
+    val opacity: Float = 1.0f
 )
 
 class VrPrefs(context: Context) {
@@ -33,12 +36,15 @@ class VrPrefs(context: Context) {
             lock120Hz = prefs.getBoolean(KEY_LOCK_120HZ, defaults.lock120Hz),
             sbsEnabled = prefs.getBoolean(KEY_SBS_ENABLED, defaults.sbsEnabled),
             passthroughDimmer = prefs.getFloat(KEY_PASSTHROUGH_DIMMER, defaults.passthroughDimmer),
+            passthroughOverlayOpacity = prefs.getFloat(KEY_PASSTHROUGH_OVERLAY, defaults.passthroughOverlayOpacity).coerceIn(0f, 1f),
             renderScale = prefs.getFloat(KEY_RENDER_SCALE, defaults.renderScale),
             swapHands = prefs.getBoolean(KEY_SWAP_HANDS, defaults.swapHands),
             showHandSkeleton = prefs.getBoolean(KEY_SHOW_SKELETON, defaults.showHandSkeleton),
             screenWarmth = prefs.getFloat(KEY_SCREEN_WARMTH, defaults.screenWarmth).coerceIn(0f, 1f),
             screenBrightness = prefs.getFloat(KEY_SCREEN_BRIGHTNESS, defaults.screenBrightness).coerceIn(0.3f, 1.2f),
-            autoNextVideo = prefs.getBoolean(KEY_AUTO_NEXT_VIDEO, defaults.autoNextVideo)
+            autoNextVideo = prefs.getBoolean(KEY_AUTO_NEXT_VIDEO, defaults.autoNextVideo),
+            microgesturesEnabled = prefs.getBoolean(KEY_MICROGESTURES_ENABLED, defaults.microgesturesEnabled),
+            workspaceLayoutMode = readEnum(KEY_WORKSPACE_LAYOUT, defaults.workspaceLayoutMode)
         )
     }
 
@@ -57,12 +63,15 @@ class VrPrefs(context: Context) {
             .putBoolean(KEY_LOCK_120HZ, config.lock120Hz)
             .putBoolean(KEY_SBS_ENABLED, config.sbsEnabled)
             .putFloat(KEY_PASSTHROUGH_DIMMER, config.passthroughDimmer)
+            .putFloat(KEY_PASSTHROUGH_OVERLAY, config.passthroughOverlayOpacity.coerceIn(0f, 1f))
             .putFloat(KEY_RENDER_SCALE, config.renderScale)
             .putBoolean(KEY_SWAP_HANDS, config.swapHands)
             .putBoolean(KEY_SHOW_SKELETON, config.showHandSkeleton)
             .putFloat(KEY_SCREEN_WARMTH, config.screenWarmth.coerceIn(0f, 1f))
             .putFloat(KEY_SCREEN_BRIGHTNESS, config.screenBrightness.coerceIn(0.3f, 1.2f))
             .putBoolean(KEY_AUTO_NEXT_VIDEO, config.autoNextVideo)
+            .putBoolean(KEY_MICROGESTURES_ENABLED, config.microgesturesEnabled)
+            .putString(KEY_WORKSPACE_LAYOUT, config.workspaceLayoutMode.name)
             .apply()
     }
 
@@ -78,6 +87,9 @@ class VrPrefs(context: Context) {
             editor.putFloat("${prefix}w", p.widthM)
             editor.putFloat("${prefix}h", p.heightM)
             editor.putBoolean("${prefix}vis", p.visible)
+            editor.putBoolean("${prefix}locked", p.isLocked)
+            editor.putBoolean("${prefix}follow", p.followHead)
+            editor.putFloat("${prefix}opacity", p.opacity)
         }
         editor.putStringSet(KEY_SAVED_PANEL_IDS, ids)
         editor.apply()
@@ -92,7 +104,10 @@ class VrPrefs(context: Context) {
             distanceM = prefs.getFloat("${prefix}dist", 2.4f).coerceIn(0.8f, 6.5f),
             widthM = prefs.getFloat("${prefix}w", 1.6f).coerceIn(0.3f, 6.0f),
             heightM = prefs.getFloat("${prefix}h", 1.0f).coerceIn(0.2f, 4.0f),
-            visible = prefs.getBoolean("${prefix}vis", false)
+            visible = prefs.getBoolean("${prefix}vis", false),
+            isLocked = prefs.getBoolean("${prefix}locked", false),
+            followHead = prefs.getBoolean("${prefix}follow", false),
+            opacity = prefs.getFloat("${prefix}opacity", 1.0f).coerceIn(0.4f, 1.0f)
         )
     }
 
@@ -107,6 +122,9 @@ class VrPrefs(context: Context) {
             editor.remove("${prefix}w")
             editor.remove("${prefix}h")
             editor.remove("${prefix}vis")
+            editor.remove("${prefix}locked")
+            editor.remove("${prefix}follow")
+            editor.remove("${prefix}opacity")
         }
         editor.remove(KEY_SAVED_PANEL_IDS)
         editor.apply()
@@ -189,12 +207,15 @@ class VrPrefs(context: Context) {
         private const val KEY_LOCK_120HZ = "lock_120hz"
         private const val KEY_SBS_ENABLED = "sbs_enabled"
         private const val KEY_PASSTHROUGH_DIMMER = "passthrough_dimmer"
+        private const val KEY_PASSTHROUGH_OVERLAY = "passthrough_overlay_opacity"
         private const val KEY_RENDER_SCALE = "render_scale"
         private const val KEY_SWAP_HANDS = "swap_hands"
         private const val KEY_SHOW_SKELETON = "show_hand_skeleton"
         private const val KEY_SCREEN_WARMTH = "screen_warmth"
         private const val KEY_SCREEN_BRIGHTNESS = "screen_brightness"
         private const val KEY_AUTO_NEXT_VIDEO = "auto_next_video"
+        private const val KEY_MICROGESTURES_ENABLED = "microgestures_enabled"
+        private const val KEY_WORKSPACE_LAYOUT = "workspace_layout_mode"
         private const val KEY_LAST_BROWSER_URL = "last_browser_url"
         private const val KEY_SAVED_PANEL_IDS = "saved_panel_ids"
         private const val PANEL_PREFIX = "panel_layout_"

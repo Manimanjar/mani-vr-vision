@@ -20,7 +20,12 @@ class OneEuroFilter(
         tPrevNs = 0L
     }
 
-    fun filter(value: Float, timestampNs: Long = System.nanoTime()): Float {
+    fun filter(
+        value: Float,
+        timestampNs: Long = System.nanoTime(),
+        minCutoffOverride: Float = -1f,
+        betaOverride: Float = -1f
+    ): Float {
         if (!initialized) {
             initialized = true
             xPrev = value
@@ -37,8 +42,20 @@ class OneEuroFilter(
         val dxHat = exponentialSmoothing(aD, dx, dxPrev)
         dxPrev = dxHat
 
-        val cutoff = minCutoff + beta * abs(dxHat)
-        val a = smoothingFactor(dt, cutoff)
+        val baseMinCutoff = if (minCutoffOverride >= 0f) minCutoffOverride else minCutoff
+        val activeBeta = if (betaOverride >= 0f) betaOverride else beta
+
+        // Velocity-adaptive cutoff: extra jitter suppression when near-still, faster response on quick motion
+        val speed = abs(dxHat)
+        val adaptiveCutoff = if (betaOverride in 0f..0.02f) {
+            baseMinCutoff + activeBeta * speed
+        } else {
+            val stillnessBlend = (speed / 0.12f).coerceIn(0f, 1f)
+            val lowJitterMin = baseMinCutoff * (0.58f + 0.42f * stillnessBlend)
+            lowJitterMin + activeBeta * speed * (1f + 0.35f * stillnessBlend)
+        }
+
+        val a = smoothingFactor(dt, adaptiveCutoff)
         val xHat = exponentialSmoothing(a, value, xPrev)
         xPrev = xHat
         return xHat
@@ -66,9 +83,16 @@ class OneEuroFilter2D(
         fy.reset()
     }
 
-    fun filter(x: Float, y: Float, timestampNs: Long, out: FloatArray) {
-        out[0] = fx.filter(x, timestampNs)
-        out[1] = fy.filter(y, timestampNs)
+    fun filter(
+        x: Float,
+        y: Float,
+        timestampNs: Long,
+        out: FloatArray,
+        minCutoffOverride: Float = -1f,
+        betaOverride: Float = -1f
+    ) {
+        out[0] = fx.filter(x, timestampNs, minCutoffOverride, betaOverride)
+        out[1] = fy.filter(y, timestampNs, minCutoffOverride, betaOverride)
     }
 }
 
@@ -87,9 +111,17 @@ class OneEuroFilter3D(
         fz.reset()
     }
 
-    fun filter(x: Float, y: Float, z: Float, timestampNs: Long, out: FloatArray) {
-        out[0] = fx.filter(x, timestampNs)
-        out[1] = fy.filter(y, timestampNs)
-        out[2] = fz.filter(z, timestampNs)
+    fun filter(
+        x: Float,
+        y: Float,
+        z: Float,
+        timestampNs: Long,
+        out: FloatArray,
+        minCutoffOverride: Float = -1f,
+        betaOverride: Float = -1f
+    ) {
+        out[0] = fx.filter(x, timestampNs, minCutoffOverride, betaOverride)
+        out[1] = fy.filter(y, timestampNs, minCutoffOverride, betaOverride)
+        out[2] = fz.filter(z, timestampNs, minCutoffOverride, betaOverride)
     }
 }

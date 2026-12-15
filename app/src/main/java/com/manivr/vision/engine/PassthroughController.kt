@@ -50,6 +50,39 @@ class PassthroughController(private val context: Context) {
     @Volatile
     private var activeDesired: Boolean = false
     private val opening = AtomicBoolean(false)
+    private var autoSleepRunnable: Runnable? = null
+
+    fun setVisibilityAndPower(alpha: Float, shouldKeepAwake: Boolean, autoSleepDelayMs: Long = 1200L) {
+        dimmerAlpha = alpha.coerceIn(0f, 1f)
+        synchronized(lock) {
+            ensureThreadLocked()
+            val h = handler
+            autoSleepRunnable?.let { h?.removeCallbacks(it) }
+            autoSleepRunnable = null
+            if (shouldKeepAwake && dimmerAlpha > 0.005f) {
+                activeDesired = true
+                if (targetSurfaceTexture != null && cameraDevice == null) {
+                    openCameraLocked()
+                }
+            } else if (!shouldKeepAwake || dimmerAlpha <= 0.005f) {
+                if (!shouldKeepAwake) {
+                    activeDesired = false
+                    closeCameraLocked()
+                } else {
+                    val r = Runnable {
+                        synchronized(lock) {
+                            if (dimmerAlpha <= 0.005f) {
+                                activeDesired = false
+                                closeCameraLocked()
+                            }
+                        }
+                    }
+                    autoSleepRunnable = r
+                    h?.postDelayed(r, autoSleepDelayMs)
+                }
+            }
+        }
+    }
 
     val aspectRatio: Float
         get() {
@@ -71,6 +104,8 @@ class PassthroughController(private val context: Context) {
         synchronized(lock) {
             activeDesired = true
             ensureThreadLocked()
+            autoSleepRunnable?.let { handler?.removeCallbacks(it) }
+            autoSleepRunnable = null
             if (targetSurfaceTexture != null && cameraDevice == null) {
                 openCameraLocked()
             }
@@ -80,6 +115,8 @@ class PassthroughController(private val context: Context) {
     fun pause() {
         synchronized(lock) {
             activeDesired = false
+            autoSleepRunnable?.let { handler?.removeCallbacks(it) }
+            autoSleepRunnable = null
             closeCameraLocked()
         }
     }
@@ -87,6 +124,8 @@ class PassthroughController(private val context: Context) {
     fun release() {
         synchronized(lock) {
             activeDesired = false
+            autoSleepRunnable?.let { handler?.removeCallbacks(it) }
+            autoSleepRunnable = null
             closeCameraLocked()
             targetSurfaceTexture = null
             thread?.quitSafely()
