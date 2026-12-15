@@ -21,23 +21,16 @@ import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.LifecycleOwner
 import com.google.mediapipe.framework.image.BitmapImageBuilder
+import com.google.mediapipe.framework.image.MPImage
 import com.google.mediapipe.tasks.core.BaseOptions
 import com.google.mediapipe.tasks.core.Delegate
 import com.google.mediapipe.tasks.vision.core.RunningMode
 import com.google.mediapipe.tasks.vision.handlandmarker.HandLandmarker
+import com.google.mediapipe.tasks.vision.handlandmarker.HandLandmarker.HandLandmarkerOptions
 import com.google.mediapipe.tasks.vision.handlandmarker.HandLandmarkerResult
 import com.manivr.vision.engine.EnvironmentMode
 import com.manivr.vision.engine.PassthroughController
 import com.manivr.vision.engine.SpatialRenderer
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.cancel
-import kotlinx.coroutines.launch
-import java.io.File
-import java.io.FileOutputStream
-import java.net.HttpURLConnection
-import java.net.URL
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
@@ -58,7 +51,6 @@ class HandTrackingController(
     private val mlExecutor: ExecutorService = Executors.newSingleThreadExecutor { r ->
         Thread(r, "HandML-Thread")
     }
-    private val ioScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     private var handLandmarker: HandLandmarker? = null
     private var cameraProvider: ProcessCameraProvider? = null
@@ -68,7 +60,6 @@ class HandTrackingController(
     private val filter2D = OneEuroFilter2D(minCutoff = 1.3f, beta = 0.09f)
     private val filteredOut = FloatArray(2)
 
-    private val isDownloading = AtomicBoolean(false)
     private val isProcessingFrame = AtomicBoolean(false)
 
     @Volatile
@@ -111,14 +102,8 @@ class HandTrackingController(
         isSleeping = false
         lastGestureTimeMs = System.currentTimeMillis()
 
-        val modelFile = File(context.filesDir, MODEL_FILENAME)
-        if (!modelFile.exists() || modelFile.length() < 100_000L) {
-            downloadModelAsync(modelFile)
-            return
-        }
-
         mlExecutor.execute {
-            if (ensureLandmarker(modelFile)) {
+            if (ensureLandmarker()) {
                 mainHandler.post { bindCameraX() }
             }
         }
@@ -165,7 +150,6 @@ class HandTrackingController(
 
     fun release() {
         stop()
-        ioScope.cancel()
         mlExecutor.execute {
             handLandmarker?.close()
             handLandmarker = null
@@ -175,67 +159,21 @@ class HandTrackingController(
         mlExecutor.shutdown()
     }
 
-    private fun downloadModelAsync(targetFile: File) {
-        if (!isDownloading.compareAndSet(false, true)) return
-        onStatusChanged("Downloading Hand Model 0%...")
-        ioScope.launch {
-            val tmpFile = File(context.filesDir, "$MODEL_FILENAME.tmp")
-            try {
-                val conn = (URL(MODEL_URL).openConnection() as HttpURLConnection).apply {
-                    connectTimeout = 10_000
-                    readTimeout = 15_000
-                }
-                conn.connect()
-                val total = conn.contentLength.coerceAtLeast(1)
-                var downloaded = 0L
-                var lastPct = -1
-                conn.inputStream.use { input ->
-                    FileOutputStream(tmpFile).use { output ->
-                        val buf = ByteArray(16 * 1024)
-                        while (true) {
-                            val n = input.read(buf)
-                            if (n <= 0) break
-                            output.write(buf, 0, n)
-                            downloaded += n
-                            val pct = ((downloaded * 100L) / total).toInt().coerceIn(0, 100)
-                            if (pct >= lastPct + 10) {
-                                lastPct = pct
-                                mainHandler.post {
-                                    onStatusChanged("Downloading Hand Model $pct%...")
-                                }
-                            }
-                        }
-                    }
-                }
-                if (tmpFile.renameTo(targetFile)) {
-                    mainHandler.post {
-                        onStatusChanged("Hand Model ready")
-                        if (isEnabled && !isSleeping) start()
-                    }
-                } else {
-                    tmpFile.delete()
-                    mainHandler.post { onStatusChanged("Model save failed (Gaze/BT active)") }
-                }
-            } catch (_: Exception) {
-                tmpFile.delete()
-                mainHandler.post {
-                    onStatusChanged("Offline: Hand model unavailable (Gaze/BT active)")
-                }
-            } finally {
-                isDownloading.set(false)
-            }
-        }
-    }
-
-    private fun ensureLandmarker(modelFile: File): Boolean {
+    private fun ensureLandmarker(): Boolean {
         if (handLandmarker != null) return true
+        try {
+            context.assets.open(MODEL_FILENAME).close()
+        } catch (_: Exception) {
+            mainHandler.post { onStatusChanged("Hand model asset missing (Gaze/BT active)") }
+            return false
+        }
         return try {
-            handLandmarker = buildLandmarker(modelFile, Delegate.GPU)
+            handLandmarker = buildLandmarker(Delegate.GPU)
             mainHandler.post { onStatusChanged("Hands: GPU Active") }
             true
         } catch (_: Throwable) {
             try {
-                handLandmarker = buildLandmarker(modelFile, Delegate.CPU)
+                handLandmarker = buildLandmarker(Delegate.CPU)
                 mainHandler.post { onStatusChanged("Hands: CPU Active") }
                 true
             } catch (_: Throwable) {
@@ -245,9 +183,9 @@ class HandTrackingController(
         }
     }
 
-    private fun buildLandmarker(modelFile: File, delegate: Delegate): HandLandmarker {
+    private fun buildLandmarker(delegate: Delegate): HandLandmarker {
         val baseOptions = BaseOptions.builder()
-            .setModelAssetPath(modelFile.absolutePath)
+            .setModelAssetPath(MODEL_FILENAME)
             .setDelegate(delegate)
             .build()
         val options = HandLandmarkerOptions.builder()
@@ -257,8 +195,8 @@ class HandTrackingController(
             .setMinHandDetectionConfidence(0.55f)
             .setMinHandPresenceConfidence(0.55f)
             .setMinTrackingConfidence(0.55f)
-            .setResultListener { result, _ -> processLandmarks(result) }
-            .setErrorListener { _ -> }
+            .setResultListener { result: HandLandmarkerResult, _: MPImage -> processLandmarks(result) }
+            .setErrorListener { _: RuntimeException -> }
             .build()
         return HandLandmarker.createFromOptions(context, options)
     }
@@ -365,11 +303,8 @@ class HandTrackingController(
                 bmp.copyPixelsFromBuffer(buf)
             } else {
                 val needed = rowBytes * h
-                var tight = tightRgbaBuffer
-                if (tight == null || tight.capacity() < needed) {
-                    tight = java.nio.ByteBuffer.allocateDirect(needed)
-                    tightRgbaBuffer = tight
-                }
+                val tight = tightRgbaBuffer?.takeIf { it.capacity() >= needed }
+                    ?: java.nio.ByteBuffer.allocateDirect(needed).also { tightRgbaBuffer = it }
                 tight.clear()
                 val rowScratch = ByteArray(rowBytes)
                 for (row in 0 until h) {
@@ -466,8 +401,6 @@ class HandTrackingController(
 
     companion object {
         private const val MODEL_FILENAME = "hand_landmarker.task"
-        private const val MODEL_URL =
-            "https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task"
         private const val PINCH_ENGAGE_THRESHOLD = 0.055f
         private const val PINCH_RELEASE_THRESHOLD = 0.080f
         private const val OPEN_PALM_HOLD_MS = 500L
