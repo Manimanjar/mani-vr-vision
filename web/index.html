@@ -33,10 +33,13 @@
   <!-- CSS3D Spatial Stage (Mono AR only) -->
   <div id="css3d-stage"></div>
 
+  <!-- Flat Touch Mode Container (for iframe direct tap) -->
+  <div id="flat-panel-stage" class="hidden"></div>
+
   <!-- AMOLED Eye-Comfort & Dimming Overlay -->
   <div id="eye-comfort-overlay"></div>
 
-  <!-- Lens Vignette Overlay (SBS / Optics) -->
+  <!-- Lens Vignette Overlay -->
   <div id="vignette-overlay"></div>
 
   <!-- Pixel-Exact Hand Skeleton & Dwell/Dimmer Overlay -->
@@ -66,24 +69,75 @@
     <span id="diag-text">Hands: --fps | Mono | --% | --:--</span>
   </div>
 
-  <!-- Sleep Timer / Mode Pill (Top-Right) -->
+  <!-- Top-Right Status & Quick Actions -->
   <div id="hud-top-right">
+    <span id="rec-badge" class="rec-badge hidden">● REC 00:00</span>
     <button id="btn-theater-exit" class="glass-btn hidden" data-xr-click>Exit Theater</button>
-    <button id="btn-voice" class="glass-btn" title="Voice Commands" data-xr-click>Mic</button>
+    <button id="btn-voice" class="glass-btn" title="Voice Commands (B)" data-xr-click>Mic</button>
     <button id="btn-wake-hands" class="glass-btn hidden" data-xr-click>Wake Hands</button>
   </div>
 
   <!-- Non-blocking Toast -->
   <div id="toast-bar" class="hidden"></div>
 
-  <!-- Palm-Anchored Radial Quick Menu -->
+  <!-- Floating Air Draw Toolbar -->
+  <div id="draw-bar" class="glass-panel floating-bar hidden">
+    <button class="swatch active" data-col="#5EE0FF" style="background:#5EE0FF;" data-xr-click></button>
+    <button class="swatch" data-col="#FF4F9A" style="background:#FF4F9A;" data-xr-click></button>
+    <button class="swatch" data-col="#FFD23F" style="background:#FFD23F;" data-xr-click></button>
+    <button class="swatch" data-col="#7DFF6A" style="background:#7DFF6A;" data-xr-click></button>
+    <button id="d-mode" class="pill-btn" data-xr-click>Mode: Free</button>
+    <button id="d-undo" class="pill-btn" data-xr-click>Undo</button>
+    <button id="d-clear" class="pill-btn" data-xr-click>Clear</button>
+    <button id="d-keep" class="pill-btn active" data-xr-click>Keep: On</button>
+    <button id="d-done" class="hud-btn primary" data-xr-click>Done</button>
+  </div>
+
+  <!-- Floating 3D Objects Spawn Bar -->
+  <div id="objects-bar" class="glass-panel floating-bar hidden">
+    <button class="pill-btn obj-spawn" data-obj="planet" data-xr-click>Planet</button>
+    <button class="pill-btn obj-spawn" data-obj="rocket" data-xr-click>Rocket</button>
+    <button class="pill-btn obj-spawn" data-obj="torus" data-xr-click>Torus</button>
+    <button class="pill-btn obj-spawn" data-obj="crystal" data-xr-click>Crystal</button>
+    <button class="pill-btn obj-spawn" data-obj="donut" data-xr-click>Donut</button>
+    <button id="o-clear" class="pill-btn" data-xr-click>Clear</button>
+    <button id="o-done" class="hud-btn primary" data-xr-click>Done</button>
+  </div>
+
+  <!-- Floating Balloon Pop Game HUD -->
+  <div id="game-bar" class="glass-panel floating-bar hidden">
+    <span id="game-stats" class="mono-time">Score: 0 | 60s | Best: 0</span>
+    <button id="g-stop" class="hud-btn primary" data-xr-click>Stop</button>
+  </div>
+
+  <!-- Palm-Anchored Concentric 22-Tile Radial App Ring -->
   <div id="radial-ring" class="hidden">
-    <button class="radial-item" data-action="playpause" style="--angle: -90deg;">Play/Pause</button>
-    <button class="radial-item" data-action="theater" style="--angle: -30deg;">Theater</button>
-    <button class="radial-item" data-action="peek" style="--angle: 30deg;">5s Peek</button>
-    <button class="radial-item" data-action="sbs" style="--angle: 90deg;">VR SBS</button>
-    <button class="radial-item" data-action="recenter" style="--angle: 150deg;">Recenter</button>
-    <button class="radial-item" data-action="menu" style="--angle: 210deg;">Menu</button>
+    <!-- Inner Ring (8) -->
+    <button class="radial-item inner" data-action="cinema" style="--a: -90deg;">Cinema</button>
+    <button class="radial-item inner" data-action="youtube" style="--a: -45deg;">YouTube</button>
+    <button class="radial-item inner" data-action="browser" style="--a: 0deg;">Browser</button>
+    <button class="radial-item inner" data-action="spotify" style="--a: 45deg;">Spotify</button>
+    <button class="radial-item inner" data-action="markets" style="--a: 90deg;">Markets</button>
+    <button class="radial-item inner" data-action="keyboard" style="--a: 135deg;">Keyboard</button>
+    <button class="radial-item inner" data-action="notes" style="--a: 180deg;">Notes</button>
+    <button class="radial-item inner" data-action="menu" style="--a: 225deg;">Settings</button>
+
+    <!-- Outer Ring (14) -->
+    <button class="radial-item outer" data-action="utility" style="--a: -90deg;">Calc/Timer</button>
+    <button class="radial-item outer" data-action="photos" style="--a: -64deg;">Photos</button>
+    <button class="radial-item outer" data-action="draw" style="--a: -38deg;">Air Draw</button>
+    <button class="radial-item outer" data-action="objects" style="--a: -12deg;">3D Objects</button>
+    <button class="radial-item outer" data-action="game" style="--a: 14deg;">Pop Game</button>
+    <button class="radial-item outer" data-action="worlds" style="--a: 40deg;">Worlds</button>
+    <button class="radial-item outer" data-action="weather" style="--a: 66deg;">Weather</button>
+    <button class="radial-item outer" data-action="clock" style="--a: 92deg;">Clock</button>
+    <button class="radial-item outer" data-action="theater" style="--a: 118deg;">Theater</button>
+    <button class="radial-item outer" data-action="peek" style="--a: 144deg;">5s Peek</button>
+    <button class="radial-item outer" data-action="snapshot" style="--a: 170deg;">Snapshot</button>
+    <button class="radial-item outer" data-action="record" style="--a: 196deg;">Record</button>
+    <button class="radial-item outer" data-action="guide" style="--a: 222deg;">Guide</button>
+    <button class="radial-item outer danger" data-action="close" style="--a: 248deg;">Close</button>
+
     <div class="radial-core">XR</div>
   </div>
 
@@ -101,7 +155,8 @@
 
   <!-- Bottom Primary HUD -->
   <nav id="hud-bottom" class="glass-panel">
-    <button id="btn-menu" class="hud-btn" data-xr-click>Menu</button>
+    <button id="btn-menu" class="hud-btn" data-xr-click>Settings</button>
+    <button id="btn-apps" class="hud-btn" data-xr-click>Apps</button>
     <button id="btn-sbs" class="hud-btn" data-xr-click>VR SBS</button>
     <button id="btn-load-movie" class="hud-btn primary" data-xr-click>Load Movie</button>
     <button id="btn-peek" class="hud-btn" data-xr-click>5s Peek</button>
@@ -109,7 +164,7 @@
     <button id="btn-lying" class="hud-btn" data-xr-click>Bed Mode</button>
   </nav>
 
-  <!-- Main XR Drawer / Modal -->
+  <!-- 4-Tab Quest Settings Hub -->
   <section id="menu-panel" class="glass-panel hidden">
     <header class="menu-header">
       <div class="menu-brand">
@@ -123,22 +178,70 @@
     </header>
 
     <div class="menu-tabs" role="tablist">
-      <button class="tab-btn active" data-tab="cinema" data-xr-click>Cinema</button>
-      <button class="tab-btn" data-tab="worlds" data-xr-click>Worlds</button>
-      <button class="tab-btn" data-tab="optics" data-xr-click>VR Optics</button>
-      <button class="tab-btn" data-tab="audio" data-xr-click>Audio &amp; Subs</button>
-      <button class="tab-btn" data-tab="browser" data-xr-click>Browser</button>
-      <button class="tab-btn" data-tab="input" data-xr-click>Input &amp; Comfort</button>
+      <button class="tab-btn active" data-tab="display" data-xr-click>1. Display &amp; VR</button>
+      <button class="tab-btn" data-tab="cinema" data-xr-click>2. Cinema &amp; Media</button>
+      <button class="tab-btn" data-tab="input" data-xr-click>3. Hands &amp; Input</button>
+      <button class="tab-btn" data-tab="workspace" data-xr-click>4. Workspace &amp; Capture</button>
     </div>
 
     <div class="menu-body">
-      <!-- TAB: CINEMA -->
-      <div class="tab-pane active" data-pane="cinema">
+      <!-- TAB 1: DISPLAY & VR -->
+      <div class="tab-pane active" data-pane="display">
         <div class="control-group">
-          <label>Media Source</label>
+          <label>View Mode &amp; Orientation</label>
           <div class="btn-row">
-            <button id="m-open-file" class="hud-btn primary" data-xr-click>Local Video File</button>
+            <button id="m-toggle-sbs" class="hud-btn primary" data-xr-click>Toggle Dual-Eye VR SBS</button>
+            <button id="m-recenter" class="hud-btn" data-xr-click>Recenter Yaw</button>
+            <button id="m-lying" class="hud-btn" data-xr-click>Lying-Down Bed Mode</button>
+            <button id="m-reset-horizon" class="hud-btn" data-xr-click>Reset Horizon</button>
+            <button id="m-quick-peek" class="hud-btn" data-xr-click>5s Quick Peek</button>
+          </div>
+        </div>
+
+        <div class="control-group">
+          <label>Headset Lens Presets &amp; Optics</label>
+          <div id="lens-preset-row" class="btn-row"></div>
+          <div class="grid-2">
+            <label class="slider-lbl">IPD (Eye Separation) <span id="val-ipd">63 mm</span>
+              <input id="rng-ipd" type="range" min="0.054" max="0.074" step="0.0005" value="0.063" />
+            </label>
+            <label class="slider-lbl">VR Scale <span id="val-vrscale">0.92</span>
+              <input id="rng-vrscale" type="range" min="0.70" max="1.15" step="0.01" value="0.92" />
+            </label>
+            <label class="slider-lbl">Field of View <span id="val-fov">96°</span>
+              <input id="rng-fov" type="range" min="72" max="116" step="1" value="96" />
+            </label>
+            <label class="slider-lbl">Lens Vignette <span id="val-vignette">28%</span>
+              <input id="rng-vignette" type="range" min="0" max="0.65" step="0.01" value="0.28" />
+            </label>
+          </div>
+        </div>
+
+        <div class="control-group">
+          <label>7 GPU Worlds &amp; Passthrough</label>
+          <div id="worlds-grid" class="worlds-grid"></div>
+          <div class="grid-3">
+            <label class="slider-lbl">Passthrough Dimmer <span id="val-passthrough">78%</span>
+              <input id="rng-passthrough" type="range" min="0" max="1" step="0.01" value="0.78" />
+            </label>
+            <label class="slider-lbl">Warm Night Filter <span id="val-warmth">0%</span>
+              <input id="rng-warmth" type="range" min="0" max="0.75" step="0.01" value="0" />
+            </label>
+            <label class="slider-lbl">AMOLED Brightness <span id="val-brightness">100%</span>
+              <input id="rng-brightness" type="range" min="0" max="1" step="0.01" value="1" />
+            </label>
+          </div>
+        </div>
+      </div>
+
+      <!-- TAB 2: CINEMA & MEDIA -->
+      <div class="tab-pane" data-pane="cinema">
+        <div class="control-group">
+          <label>Media &amp; Photo Sources</label>
+          <div class="btn-row">
+            <button id="m-open-file" class="hud-btn primary" data-xr-click>Load Video File</button>
             <button id="m-open-sub" class="hud-btn" data-xr-click>Load .SRT / .VTT</button>
+            <button id="m-open-photos" class="hud-btn" data-xr-click>360°/3D Photo Viewer</button>
             <button id="m-toggle-theater" class="hud-btn" data-xr-click>Theater Mode</button>
           </div>
           <div class="url-row">
@@ -164,8 +267,8 @@
               <option value="VR_360">VR 360 Sphere</option>
             </select>
             <div class="toggle-row">
-              <label class="chk"><input id="chk-eyeswap" type="checkbox" /> Eye-Swap (L/R Flip)</label>
-              <label class="chk"><input id="chk-force2d" type="checkbox" /> Force 2D Single-Eye</label>
+              <label class="chk"><input id="chk-eyeswap" type="checkbox" /> Eye-Swap (L/R)</label>
+              <label class="chk"><input id="chk-force2d" type="checkbox" /> Force 2D</label>
             </div>
           </div>
 
@@ -199,9 +302,6 @@
           <label class="slider-lbl">Curve <span id="val-curve">42%</span>
             <input id="rng-curve" type="range" min="0" max="1" step="0.02" value="0.42" />
           </label>
-        </div>
-
-        <div class="grid-3">
           <label class="slider-lbl">Contrast <span id="val-contrast">1.00</span>
             <input id="rng-contrast" type="range" min="0.5" max="1.6" step="0.02" value="1.0" />
           </label>
@@ -215,73 +315,7 @@
 
         <div class="grid-2">
           <div class="control-group">
-            <label>A-B Loop <span id="val-ab" class="sub-label">Inactive</span></label>
-            <div class="btn-row">
-              <button id="btn-ab-a" class="hud-btn" data-xr-click>Set A</button>
-              <button id="btn-ab-b" class="hud-btn" data-xr-click>Set B</button>
-              <button id="btn-ab-clear" class="hud-btn" data-xr-click>Clear</button>
-            </div>
-          </div>
-          <div class="control-group">
-            <label>Sleep Timer <span id="val-sleep" class="sub-label">Off</span></label>
-            <select id="sel-sleep">
-              <option value="0">Off</option>
-              <option value="15">15 Minutes</option>
-              <option value="30">30 Minutes</option>
-              <option value="45">45 Minutes</option>
-              <option value="60">60 Minutes</option>
-              <option value="end">End of Video</option>
-            </select>
-          </div>
-        </div>
-      </div>
-
-      <!-- TAB: WORLDS -->
-      <div class="tab-pane" data-pane="worlds">
-        <div id="worlds-grid" class="worlds-grid"></div>
-        <div class="control-group">
-          <label class="slider-lbl">Camera Passthrough Alpha <span id="val-passthrough">78%</span>
-            <input id="rng-passthrough" type="range" min="0" max="1" step="0.01" value="0.78" />
-          </label>
-          <div class="btn-row">
-            <button id="m-quick-peek" class="hud-btn primary" data-xr-click>5-Second Quick Peek</button>
-          </div>
-        </div>
-      </div>
-
-      <!-- TAB: VR OPTICS -->
-      <div class="tab-pane" data-pane="optics">
-        <div class="control-group">
-          <label>Headset Lens Preset</label>
-          <div id="lens-preset-row" class="btn-row"></div>
-        </div>
-        <div class="grid-2">
-          <label class="slider-lbl">IPD (Eye Separation) <span id="val-ipd">63 mm</span>
-            <input id="rng-ipd" type="range" min="0.054" max="0.074" step="0.0005" value="0.063" />
-          </label>
-          <label class="slider-lbl">VR Scale <span id="val-vrscale">0.92</span>
-            <input id="rng-vrscale" type="range" min="0.70" max="1.15" step="0.01" value="0.92" />
-          </label>
-          <label class="slider-lbl">Field of View <span id="val-fov">96°</span>
-            <input id="rng-fov" type="range" min="72" max="116" step="1" value="96" />
-          </label>
-          <label class="slider-lbl">Lens Vignette <span id="val-vignette">28%</span>
-            <input id="rng-vignette" type="range" min="0" max="0.65" step="0.01" value="0.28" />
-          </label>
-        </div>
-        <div class="btn-row">
-          <button id="m-toggle-sbs" class="hud-btn primary" data-xr-click>Toggle Dual-Eye VR SBS</button>
-          <button id="m-recenter" class="hud-btn" data-xr-click>Recenter Yaw</button>
-          <button id="m-lying" class="hud-btn" data-xr-click>Lying-Down Ceiling Mode</button>
-          <button id="m-reset-horizon" class="hud-btn" data-xr-click>Reset Horizon</button>
-        </div>
-      </div>
-
-      <!-- TAB: AUDIO & SUBS -->
-      <div class="tab-pane" data-pane="audio">
-        <div class="grid-2">
-          <div class="control-group">
-            <label>5-Band Equalizer &amp; Booster</label>
+            <label>5-Band EQ &amp; 200% Booster</label>
             <select id="sel-eq">
               <option value="cinema">Cinema Spatial</option>
               <option value="voice">Clear Voice</option>
@@ -294,70 +328,127 @@
             <label class="slider-lbl">Bass Boost <span id="val-bass">0 dB</span>
               <input id="rng-bass" type="range" min="0" max="12" step="0.5" value="0" />
             </label>
-            <label class="slider-lbl">BT Audio Latency Cue <span id="val-bt">0 ms</span>
+            <label class="slider-lbl">BT Audio Sync <span id="val-bt">0 ms</span>
               <input id="rng-bt" type="range" min="-500" max="500" step="10" value="0" />
             </label>
           </div>
 
           <div class="control-group">
-            <label>Pro Subtitle Engine (.srt / .vtt)</label>
-            <div class="btn-row">
-              <button id="m-load-sub-2" class="hud-btn primary" data-xr-click>Load Subtitle File</button>
-              <button id="m-clear-sub" class="hud-btn" data-xr-click>Clear Subs</button>
+            <label>Subtitles, A-B Loop &amp; Sleep</label>
+            <div class="btn-row compact">
+              <button id="m-load-sub-2" class="pill-btn" data-xr-click>Load Sub</button>
+              <button id="m-clear-sub" class="pill-btn" data-xr-click>Clear Sub</button>
+              <button id="btn-ab-a" class="pill-btn" data-xr-click>Set A</button>
+              <button id="btn-ab-b" class="pill-btn" data-xr-click>Set B</button>
+              <button id="btn-ab-clear" class="pill-btn" data-xr-click>Clr AB</button>
             </div>
-            <label class="slider-lbl">Font Size <span id="val-subsize">28px</span>
-              <input id="rng-subsize" type="range" min="18" max="46" step="1" value="28" />
-            </label>
-            <label class="slider-lbl">Vertical Offset <span id="val-suby">0.00</span>
-              <input id="rng-suby" type="range" min="-0.5" max="0.5" step="0.02" value="0" />
-            </label>
-            <label class="slider-lbl">Box Opacity <span id="val-subbg">55%</span>
-              <input id="rng-subbg" type="range" min="0" max="0.95" step="0.05" value="0.55" />
-            </label>
-            <label class="slider-lbl">Subtitle Sync <span id="val-subsync">0.0s</span>
-              <input id="rng-subsync" type="range" min="-10" max="10" step="0.1" value="0" />
+            <span id="val-ab" class="sub-label">A-B Loop: Inactive</span>
+            <div class="grid-2">
+              <label class="slider-lbl">Sub Size <span id="val-subsize">28px</span>
+                <input id="rng-subsize" type="range" min="18" max="46" step="1" value="28" />
+              </label>
+              <label class="slider-lbl">Sub Sync <span id="val-subsync">0.0s</span>
+                <input id="rng-subsync" type="range" min="-10" max="10" step="0.1" value="0" />
+              </label>
+              <label class="slider-lbl">Sub Y <span id="val-suby">0.00</span>
+                <input id="rng-suby" type="range" min="-0.5" max="0.5" step="0.02" value="0" />
+              </label>
+              <label class="slider-lbl">Sub Box <span id="val-subbg">55%</span>
+                <input id="rng-subbg" type="range" min="0" max="0.95" step="0.05" value="0.55" />
+              </label>
+            </div>
+            <label class="slider-lbl">Sleep Timer <span id="val-sleep">Off</span>
+              <select id="sel-sleep">
+                <option value="0">Off</option>
+                <option value="15">15 Minutes</option>
+                <option value="30">30 Minutes</option>
+                <option value="45">45 Minutes</option>
+                <option value="60">60 Minutes</option>
+                <option value="end">End of Video</option>
+              </select>
             </label>
           </div>
         </div>
       </div>
 
-      <!-- TAB: BROWSER / BOOKMARKS -->
-      <div class="tab-pane" data-pane="browser">
-        <div class="control-group">
-          <label>Spatial AR Browser (Mono AR Panel / New Tab)</label>
-          <div class="url-row">
-            <input id="b-url" type="url" placeholder="https://..." value="https://en.wikipedia.org" />
-            <button id="b-open-ar" class="hud-btn primary" data-xr-click>Open AR Card</button>
-            <button id="b-close-ar" class="hud-btn" data-xr-click>Close AR</button>
-          </div>
-        </div>
-        <div id="bookmarks-grid" class="bookmarks-grid"></div>
-      </div>
-
-      <!-- TAB: INPUT & COMFORT -->
+      <!-- TAB 3: HANDS & INPUT -->
       <div class="tab-pane" data-pane="input">
         <div class="grid-2">
           <div class="control-group">
             <label>MediaPipe Hand Tracking</label>
             <label class="chk"><input id="chk-hands" type="checkbox" checked /> Enable Hand Tracking</label>
-            <label class="chk"><input id="chk-twohands" type="checkbox" /> 2-Hand Scale Tracking (Heavier)</label>
-            <label class="chk"><input id="chk-skeleton" type="checkbox" checked /> Render Hand Skeleton</label>
+            <label class="chk"><input id="chk-twohands" type="checkbox" /> 2-Hand Scale Tracking</label>
+            <label class="chk"><input id="chk-skeleton" type="checkbox" checked /> Show Hand Skeleton</label>
+            <label class="chk"><input id="chk-swaphands" type="checkbox" /> Swap L/R Primary Hand</label>
             <label class="chk"><input id="chk-micro" type="checkbox" checked /> Fist + Thumb Microgestures</label>
             <label class="chk"><input id="chk-autosleep" type="checkbox" checked /> Auto-Sleep Hands in Cinema (6s)</label>
             <label class="chk"><input id="chk-gazedwell" type="checkbox" /> Gaze Dwell-Click in VR (0.8s)</label>
           </div>
 
           <div class="control-group">
-            <label>AMOLED Eye-Comfort</label>
-            <label class="slider-lbl">Warmth (Blue-Light Filter) <span id="val-warmth">0%</span>
-              <input id="rng-warmth" type="range" min="0" max="0.75" step="0.01" value="0" />
-            </label>
-            <label class="slider-lbl">AMOLED Brightness <span id="val-brightness">100%</span>
-              <input id="rng-brightness" type="range" min="0" max="1" step="0.01" value="1" />
-            </label>
+            <label>Voice, Audio &amp; Onboarding</label>
+            <div class="btn-row">
+              <button id="m-voice-mic" class="hud-btn primary" data-xr-click>Voice Commands (B)</button>
+              <button id="m-sound-test" class="hud-btn" data-xr-click>Sound Test (660Hz)</button>
+              <button id="m-launch-tut" class="hud-btn" data-xr-click>Launch Tutorial</button>
+              <button id="m-open-guide" class="hud-btn" data-xr-click>Controls Guide</button>
+            </div>
             <div class="shortcut-box">
-              <strong>VR Remote / Keyboard:</strong><br/>
-              Space/A: Click/Play · Arrows/D-Pad: Seek &amp; Dimmer · R/X: Recenter · L: Bed Mode · V/Y: Mono/SBS · T: Theater · P: Peek · M/B: Menu
+              <strong>Bluetooth Gamepad &amp; Keyboard Map:</strong><br/>
+              Space / A: Click or Play/Pause · B / M: Menu · R / X: Recenter<br/>
+              L: Bed Mode · V / Y: Mono/SBS · T: Theater · P: 5s Peek<br/>
+              B: Voice Mic · Arrows / D-Pad: Seek ±10s &amp; Passthrough Dimmer
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- TAB 4: WORKSPACE & CAPTURE -->
+      <div class="tab-pane" data-pane="workspace">
+        <div class="grid-2">
+          <div class="control-group">
+            <label>Spatial Apps &amp; Layout</label>
+            <div class="btn-row compact">
+              <button id="w-layout-free" class="pill-btn active" data-xr-click>Free-Float</button>
+              <button id="w-layout-car" class="pill-btn" data-xr-click>Carousel Auto-Snap</button>
+            </div>
+            <div class="btn-row">
+              <button id="w-bring-all" class="hud-btn primary" data-xr-click>Bring All Here</button>
+              <button id="w-reset-layout" class="hud-btn" data-xr-click>Reset Layout</button>
+              <button id="w-add-note" class="hud-btn" data-xr-click>+ Sticky Note</button>
+            </div>
+            <div class="btn-row compact" id="w-app-launchers">
+              <button class="pill-btn w-open" data-panel="youtube" data-xr-click>YouTube</button>
+              <button class="pill-btn w-open" data-panel="browser" data-xr-click>Browser</button>
+              <button class="pill-btn w-open" data-panel="spotify" data-xr-click>Spotify</button>
+              <button class="pill-btn w-open" data-panel="markets" data-xr-click>Markets</button>
+              <button class="pill-btn w-open" data-panel="keyboard" data-xr-click>Keyboard</button>
+              <button class="pill-btn w-open" data-panel="weather" data-xr-click>Weather</button>
+              <button class="pill-btn w-open" data-panel="clock" data-xr-click>Clock</button>
+              <button class="pill-btn w-open" data-panel="utility" data-xr-click>Calc/Timer</button>
+            </div>
+          </div>
+
+          <div class="control-group">
+            <label>3D Sandbox, Air Draw &amp; Capture</label>
+            <div class="btn-row compact">
+              <button class="pill-btn obj-spawn" data-obj="planet" data-xr-click>+ Planet</button>
+              <button class="pill-btn obj-spawn" data-obj="rocket" data-xr-click>+ Rocket</button>
+              <button class="pill-btn obj-spawn" data-obj="torus" data-xr-click>+ Torus</button>
+              <button class="pill-btn obj-spawn" data-obj="crystal" data-xr-click>+ Crystal</button>
+              <button class="pill-btn obj-spawn" data-obj="donut" data-xr-click>+ Donut</button>
+            </div>
+            <div class="btn-row">
+              <button id="w-clear-obj" class="hud-btn" data-xr-click>Clear 3D Objects</button>
+              <button id="w-open-draw" class="hud-btn" data-xr-click>Air Draw</button>
+              <button id="w-clear-draw" class="hud-btn" data-xr-click>Clear Drawings</button>
+              <button id="w-pop-game" class="hud-btn primary" data-xr-click>Balloon Pop Game</button>
+            </div>
+            <label class="chk"><input id="chk-keepdraw" type="checkbox" checked /> Keep Drawings (Persist up to 80)</label>
+            <div class="btn-row">
+              <button id="w-snapshot" class="hud-btn primary" data-xr-click>Composite Snapshot</button>
+              <button id="w-record" class="hud-btn" data-xr-click>Record WebM</button>
+              <button id="w-reset-all" class="hud-btn danger" data-xr-click>Reset All Settings</button>
             </div>
           </div>
         </div>
@@ -365,12 +456,48 @@
     </div>
   </section>
 
+  <!-- Composite Snapshot Modal -->
+  <div id="snapshot-modal" class="modal-backdrop hidden">
+    <div class="modal-card glass-panel">
+      <h3>VR Snapshot</h3>
+      <img id="snap-preview" alt="Snapshot Preview" class="snap-img" />
+      <div class="btn-row">
+        <button id="snap-share" class="hud-btn primary">Share</button>
+        <a id="snap-download" class="hud-btn" style="text-decoration:none;">Download JPEG</a>
+        <button id="snap-close" class="hud-btn">Close</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 30-Second Interactive Tutorial Modal -->
+  <div id="tutorial-modal" class="modal-backdrop hidden">
+    <div class="modal-card glass-panel">
+      <div class="sub-label" id="tut-progress">Step 1 / 4</div>
+      <h3 id="tut-step-title">Welcome</h3>
+      <p id="tut-step-desc" class="start-sub"></p>
+      <div id="tut-action-area" class="panel-col"></div>
+      <button id="tut-skip" class="pill-btn">Skip Tutorial</button>
+    </div>
+  </div>
+
+  <!-- Mono AR Auto-Prompt Modal -->
+  <div id="mono-prompt-modal" class="modal-backdrop hidden">
+    <div class="modal-card glass-panel">
+      <h3>Mono AR Mode Required</h3>
+      <p class="start-sub">Spatial web panels run in Mono AR mode. Switch from Stereo SBS to Mono AR?</p>
+      <div class="btn-row">
+        <button id="mono-yes" class="hud-btn primary">Switch to Mono AR</button>
+        <button id="mono-no" class="hud-btn">Stay in VR SBS</button>
+      </div>
+    </div>
+  </div>
+
   <!-- Android-Friendly Launch Overlay -->
   <div id="start-overlay">
     <div class="start-card glass-panel">
       <img src="./shared/icon.svg" alt="Mani VR Vision" class="start-logo" />
       <h1>Mani VR Vision</h1>
-      <p class="start-sub">WebGL Spatial IMAX Cinema · 7 GPU Worlds · MediaPipe Hand XR</p>
+      <p class="start-sub">WebGL Spatial IMAX Cinema · 11 AR Panels · 3D Sandbox · Hand XR</p>
       <div class="start-actions">
         <button id="btn-start-xr" class="hud-btn primary large">Launch XR Space</button>
         <button id="btn-start-movie" class="hud-btn large">Open Phone Video</button>
@@ -382,6 +509,7 @@
   <!-- Hidden File Inputs -->
   <input id="file-video" type="file" accept="video/*" class="hidden" />
   <input id="file-sub" type="file" accept=".srt,.vtt,text/vtt,application/x-subrip" class="hidden" />
+  <input id="file-photos" type="file" accept="image/*" multiple class="hidden" />
 
   <script type="module" src="./js/main.js"></script>
 </body>

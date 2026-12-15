@@ -129,6 +129,8 @@ export class XREngine {
     // External per-frame / per-eye hooks
     this.onBeforeEyeRender = null;
     this.onFrameCallback = null;
+    this.onAfterRender = null;
+    this.homeYaw = 0;
 
     // World groups & GPU shader uniforms
     this.worldsGroup = new THREE.Group();
@@ -139,9 +141,6 @@ export class XREngine {
       uAmbilight: { value: _colAmbilight },
       uPassFade: { value: 1.0 }
     };
-
-    // AR Browser CSS3D card
-    this.arCardObj = null;
 
     this._buildAllWorlds();
     this._bindEvents();
@@ -351,9 +350,16 @@ export class XREngine {
       _v1.set(0, 0, -1).applyQuaternion(_qDevice);
       const yaw = Math.atan2(-_v1.x, -_v1.z);
       _qYawOffset.setFromAxisAngle(_yAxis, -yaw);
+      this.homeYaw = 0;
     } else {
       _qYawOffset.identity();
+      this.homeYaw = 0;
     }
+  }
+
+  getCameraYaw() {
+    _v1.set(0, 0, -1).applyQuaternion(this.camera.quaternion);
+    return Math.atan2(-_v1.x, -_v1.z);
   }
 
   recenterLyingDown() {
@@ -746,37 +752,6 @@ export class XREngine {
     this.worldsGroup.add(rainGroup);
   }
 
-  openArWebCard(url, title = 'AR Web') {
-    this.closeArWebCard();
-    const el = document.createElement('div');
-    el.className = 'ar-web-card';
-    el.innerHTML = `
-      <div class="ar-web-header">
-        <span>${title}</span>
-        <div style="display:flex;gap:6px;">
-          <a href="${url}" target="_blank" rel="noopener" class="pill-btn" style="text-decoration:none;">New Tab</a>
-          <button class="pill-btn" data-close-ar>Close</button>
-        </div>
-      </div>
-      <iframe class="ar-web-frame" src="${url}" sandbox="allow-scripts allow-same-origin allow-forms allow-popups"></iframe>
-    `;
-    el.querySelector('[data-close-ar]').addEventListener('click', () => this.closeArWebCard());
-
-    const obj = new CSS3DObject(el);
-    _v1.set(0, 0, -2.5).applyQuaternion(this.camera.quaternion);
-    obj.position.copy(_v1);
-    obj.quaternion.copy(this.camera.quaternion);
-    obj.scale.setScalar(0.0028);
-    this.cssScene.add(obj);
-    this.arCardObj = obj;
-  }
-
-  closeArWebCard() {
-    if (!this.arCardObj) return;
-    this.cssScene.remove(this.arCardObj);
-    this.arCardObj = null;
-  }
-
   start() {
     if (this._running) return;
     this._running = true;
@@ -865,6 +840,10 @@ export class XREngine {
       this.renderer.setViewport(0, 0, w, h);
       this.renderer.render(this.scene, this.camera);
       this.cssRenderer.render(this.cssScene, this.camera);
+    }
+
+    if (this.onAfterRender) {
+      this.onAfterRender();
     }
   }
 

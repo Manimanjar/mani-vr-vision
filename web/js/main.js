@@ -6,11 +6,15 @@ import {
   subscribe,
   updateCfg,
   applyLensPreset,
-  applyWorld
+  applyWorld,
+  resetAllSettings
 } from './state.js';
 import { XREngine } from './engine.js';
 import { CinemaPlayer } from './cinema.js';
 import { HandsController } from './hands.js';
+import { VoiceAndCapture } from './voice.js';
+import { PanelsManager } from './panels.js';
+import { SandboxManager } from './sandbox.js';
 
 const $ = (id) => document.getElementById(id);
 
@@ -34,7 +38,7 @@ function showToast(msg) {
   toastTimer = setTimeout(() => el.classList.add('hidden'), 2400);
 }
 
-// Battery helper (throttled / event-driven)
+// Battery helper (event-driven)
 let batteryPct = '--';
 if (navigator.getBattery) {
   navigator.getBattery().then((bat) => {
@@ -46,7 +50,7 @@ if (navigator.getBattery) {
   }).catch(() => {});
 }
 
-// Engine + Cinema + Hands
+// 1. Engine
 const engine = new XREngine({
   glCanvas: $('gl-canvas'),
   css3dStage: $('css3d-stage'),
@@ -55,6 +59,7 @@ const engine = new XREngine({
   vignetteEl: $('vignette-overlay')
 });
 
+// 2. Cinema
 let pendingResumeSec = 0;
 let seekingDrag = false;
 
@@ -88,6 +93,88 @@ const cinema = new CinemaPlayer({
     showToast('Sleep timer triggered: paused & dimmed to 0%');
   }
 });
+
+// 3. Voice, Audio SFX, Capture & Tutorial
+let panels;
+let sandbox;
+
+const voice = new VoiceAndCapture({
+  engine,
+  cinema,
+  onToast: showToast,
+  onCommand: (cmd) => handleCommand(cmd)
+});
+
+voice.onListenChange = (listening) => {
+  $('btn-voice').classList.toggle('active', listening);
+  $('btn-voice').textContent = listening ? 'Listening' : 'Mic';
+};
+
+// 4. Panels Manager (11 CSS3D AR Panels + 360/3D Photo Viewer)
+let pendingMonoPanelId = null;
+panels = new PanelsManager({
+  engine,
+  voice,
+  onToast: showToast,
+  onPromptMono: (panelId) => {
+    pendingMonoPanelId = panelId;
+    $('mono-prompt-modal').classList.remove('hidden');
+  },
+  onRequestCinema: () => $('file-video').click(),
+  onOpenMenu: () => openSettingsTab('display')
+});
+
+$('mono-yes').onclick = async () => {
+  $('mono-prompt-modal').classList.add('hidden');
+  await engine.setSbsMode(false);
+  if (pendingMonoPanelId) {
+    panels.openPanel(pendingMonoPanelId);
+    pendingMonoPanelId = null;
+  }
+};
+$('mono-no').onclick = () => {
+  pendingMonoPanelId = null;
+  $('mono-prompt-modal').classList.add('hidden');
+};
+
+// 5. 3D Sandbox (5 Lit 3D Objects, Neon Air Drawing, 60s Balloon Pop)
+sandbox = new SandboxManager({
+  engine,
+  voice,
+  panelsMgr: panels,
+  onToast: showToast
+});
+
+function openSettingsTab(tabName) {
+  $('menu-panel').classList.remove('hidden');
+  document.querySelectorAll('.tab-btn').forEach((b) => b.classList.toggle('active', b.dataset.tab === tabName));
+  document.querySelectorAll('.tab-pane').forEach((p) => p.classList.toggle('active', p.dataset.pane === tabName));
+}
+
+function handleCommand(cmd) {
+  if (cmd === 'play') cinema.play();
+  else if (cmd === 'pause') cinema.pause();
+  else if (cmd === 'forward') cinema.seekBy(10);
+  else if (cmd === 'back') cinema.seekBy(-10);
+  else if (cmd === 'recenter') actions.recenter();
+  else if (cmd === 'lying down') actions.lyingDown();
+  else if (cmd === 'theater') actions.toggleTheater();
+  else if (cmd === 'peek') actions.quickPeek();
+  else if (cmd === 'room') applyWorld('room');
+  else if (cmd === 'cinema') applyWorld('cinema');
+  else if (cmd === 'space') applyWorld('space');
+  else if (cmd === 'black') applyWorld('amoled');
+  else if (cmd === 'vr mode') actions.toggleSbs();
+  else if (cmd === 'draw') sandbox.setDrawMode(true);
+  else if (cmd === 'game') sandbox.startBalloonGame();
+  else if (cmd === 'menu') $('menu-panel').classList.remove('hidden');
+  else if (['youtube', 'browser', 'spotify', 'markets', 'keyboard', 'weather', 'clock', 'photos'].includes(cmd)) {
+    panels.openPanel(cmd);
+  } else if (cmd === 'notes') {
+    panels.spawnStickyNote();
+  }
+  showToast(`Voice: ${cmd}`);
+}
 
 const actions = {
   recenter: () => {
@@ -123,13 +210,22 @@ const actions = {
   toggleMenu: () => {
     $('menu-panel').classList.toggle('hidden');
   },
+  toggleVoice: () => voice.toggleVoice(null),
   openRadialMenu: (x, y) => {
     const ring = $('radial-ring');
-    const padX = Math.max(120, Math.min(window.innerWidth - 120, x));
-    const padY = Math.max(120, Math.min(window.innerHeight - 120, y));
+    const padX = Math.max(165, Math.min(window.innerWidth - 165, x));
+    const padY = Math.max(165, Math.min(window.innerHeight - 165, y));
     ring.style.left = `${padX}px`;
     ring.style.top = `${padY}px`;
     ring.classList.remove('hidden');
+  },
+  updateRadialMenu: (x, y) => {
+    const ring = $('radial-ring');
+    if (ring.classList.contains('hidden')) return;
+    const padX = Math.max(165, Math.min(window.innerWidth - 165, x));
+    const padY = Math.max(165, Math.min(window.innerHeight - 165, y));
+    ring.style.left = `${padX}px`;
+    ring.style.top = `${padY}px`;
   },
   closeMenus: () => {
     $('radial-ring').classList.add('hidden');
@@ -137,9 +233,27 @@ const actions = {
   },
   onSleepChange: (sleeping) => {
     $('btn-wake-hands').classList.toggle('hidden', !sleeping);
+  },
+  onDoublePinch: (panelEl) => panels.onDoublePinch(panelEl),
+  onPanelGrabStart: (id, x, y) => panels.onPanelGrabStart(id, x, y),
+  onPanelGrabMove: (id, x, y) => panels.onPanelGrabMove(id, x, y),
+  onPanelGrabEnd: (id) => panels.onPanelGrabEnd(id),
+  onFingertipMove: (nx, ny) => sandbox.onFingertipMove(nx, ny),
+  onWorldPinchStart: (nx, ny, palmSize, cx, cy) => sandbox.onPinchStart(nx, ny, palmSize, cx, cy),
+  onWorldPinchMove: (nx, ny, palmSize, cx, cy) => sandbox.onPinchMove(nx, ny, palmSize, cx, cy),
+  onWorldPinchEnd: () => sandbox.onPinchEnd(),
+  onTwoHandScaleStart: () => {
+    sandbox.onTwoHandScaleStart();
+    panels.onTwoHandScaleStart();
+  },
+  onTwoHandScale: (factor) => {
+    if (sandbox.activeObj && !panels.focusedPanelId) return sandbox.onTwoHandScale(factor);
+    if (panels.onTwoHandScale(factor)) return true;
+    return sandbox.onTwoHandScale(factor);
   }
 };
 
+// 6. Hands Controller
 const hands = new HandsController({
   camVideo: $('cam'),
   handCanvas: $('hand-canvas'),
@@ -149,10 +263,18 @@ const hands = new HandsController({
   actions
 });
 
-engine.onBeforeEyeRender = (eye) => cinema.setEye(eye);
+engine.onBeforeEyeRender = (eye) => {
+  cinema.setEye(eye);
+  panels.setPhotoEye(eye);
+};
 engine.onFrameCallback = (nowMs) => {
   cinema.update(nowMs);
+  sandbox.update(nowMs);
+  panels.update(nowMs);
   hands.update(nowMs);
+};
+engine.onAfterRender = () => {
+  voice.captureIfPending();
 };
 
 // Diagnostic chip updated at 1Hz
@@ -165,7 +287,7 @@ setInterval(() => {
   $('diag-text').textContent = `Hands: ${handStr} | ${modeStr} | ${batteryPct} | ${hh}:${mm}`;
 }, 1000);
 
-// Render dynamic preset UI (Worlds, Lens Presets, Bookmarks)
+// Render dynamic preset UI (Worlds & Lens Presets)
 function renderDynamicLists() {
   $('menu-version').textContent = `v${presets.appVersion} WebXR`;
 
@@ -191,28 +313,8 @@ function renderDynamicLists() {
     btn.addEventListener('click', () => applyLensPreset(p.id));
     lRow.appendChild(btn);
   }
-
-  const bGrid = $('bookmarks-grid');
-  bGrid.innerHTML = '';
-  for (const b of presets.bookmarks) {
-    const btn = document.createElement('button');
-    btn.className = 'card-tile';
-    btn.setAttribute('data-xr-click', '');
-    btn.innerHTML = `<strong>[${b.icon}] ${b.name}</strong><span>${b.url.replace('https://', '')}</span>`;
-    btn.addEventListener('click', () => {
-      $('b-url').value = b.url;
-      if (cfg.sbsMode) {
-        showToast('Switch to Mono AR for spatial browser card');
-      } else {
-        engine.openArWebCard(b.url, b.name);
-        $('menu-panel').classList.add('hidden');
-      }
-    });
-    bGrid.appendChild(btn);
-  }
 }
 
-// Sync UI values from cfg
 function syncUiFromCfg() {
   $('btn-sbs').classList.toggle('active', cfg.sbsMode);
   $('btn-sbs').textContent = cfg.sbsMode ? 'Exit VR' : 'VR SBS';
@@ -271,9 +373,16 @@ function syncUiFromCfg() {
   $('chk-hands').checked = cfg.handTracking;
   $('chk-twohands').checked = cfg.numHands === 2;
   $('chk-skeleton').checked = cfg.showSkeleton;
+  $('chk-swaphands').checked = cfg.swapHands;
   $('chk-micro').checked = cfg.microgestures;
   $('chk-autosleep').checked = cfg.autoSleepHands;
   $('chk-gazedwell').checked = cfg.gazeDwell;
+
+  $('chk-keepdraw').checked = cfg.keepDrawings;
+  $('d-keep').textContent = `Keep: ${cfg.keepDrawings ? 'On' : 'Off'}`;
+  $('d-keep').classList.toggle('active', cfg.keepDrawings);
+  $('w-layout-free').classList.toggle('active', cfg.workspaceLayout === 'free');
+  $('w-layout-car').classList.toggle('active', cfg.workspaceLayout === 'carousel');
 
   $('rng-warmth').value = cfg.warmth;
   $('val-warmth').textContent = `${Math.round(cfg.warmth * 100)}%`;
@@ -283,22 +392,13 @@ function syncUiFromCfg() {
   document.querySelectorAll('#speed-pills .pill-btn').forEach((b) => {
     b.classList.toggle('active', parseFloat(b.dataset.speed) === cfg.playbackRate);
   });
-  document.querySelectorAll('#worlds-grid .card-tile').forEach((t) => {
-    t.classList.toggle('active', t.dataset.world === cfg.world);
-  });
   renderDynamicLists();
 }
 
 subscribe((_cfg, changed) => {
-  if (changed.includes('presets')) {
-    renderDynamicLists();
-  }
+  if (changed.includes('presets')) renderDynamicLists();
   engine.syncConfig();
-  if (
-    changed.some((k) =>
-      ['projection', 'aspect', 'distance', 'screenSize', 'curve', 'subOffsetY'].includes(k)
-    )
-  ) {
+  if (changed.some((k) => ['projection', 'aspect', 'distance', 'screenSize', 'curve', 'subOffsetY'].includes(k))) {
     cinema.rebuildGeometry();
   } else {
     cinema.syncUniforms();
@@ -312,7 +412,7 @@ subscribe((_cfg, changed) => {
   syncUiFromCfg();
 });
 
-// Tap on 3D canvas: wake sleeping hands or toggle Play/Pause if tapping cinema surface
+// Tap on 3D canvas: wake sleeping hands or toggle Play/Pause on cinema screen
 const _tapRay = new THREE.Raycaster();
 const _tapNdc = new THREE.Vector2();
 let downX = 0;
@@ -332,121 +432,125 @@ $('gl-canvas').addEventListener('pointerup', (e) => {
   }
 });
 
-// Wire HUD & Menu buttons
-$('btn-menu').addEventListener('click', actions.toggleMenu);
-$('btn-close-menu').addEventListener('click', () => $('menu-panel').classList.add('hidden'));
-$('btn-sbs').addEventListener('click', actions.toggleSbs);
-$('m-toggle-sbs').addEventListener('click', actions.toggleSbs);
-$('btn-peek').addEventListener('click', actions.quickPeek);
-$('m-quick-peek').addEventListener('click', actions.quickPeek);
-$('btn-recenter').addEventListener('click', actions.recenter);
-$('m-recenter').addEventListener('click', actions.recenter);
-$('btn-lying').addEventListener('click', actions.lyingDown);
-$('m-lying').addEventListener('click', actions.lyingDown);
-$('m-reset-horizon').addEventListener('click', () => {
-  engine.resetHorizon();
-  showToast('Horizon Reset');
-});
-$('btn-theater-exit').addEventListener('click', actions.toggleTheater);
-$('c-theater').addEventListener('click', actions.toggleTheater);
-$('m-toggle-theater').addEventListener('click', actions.toggleTheater);
-$('btn-wake-hands').addEventListener('click', () => hands.wakeHands());
+// HUD & Menu Buttons
+$('btn-menu').onclick = actions.toggleMenu;
+$('btn-close-menu').onclick = () => $('menu-panel').classList.add('hidden');
+$('btn-apps').onclick = () => {
+  const ring = $('radial-ring');
+  if (ring.classList.contains('hidden')) {
+    actions.openRadialMenu(window.innerWidth * 0.5, window.innerHeight * 0.5);
+  } else {
+    ring.classList.add('hidden');
+  }
+};
+$('btn-sbs').onclick = actions.toggleSbs;
+$('m-toggle-sbs').onclick = actions.toggleSbs;
+$('btn-peek').onclick = actions.quickPeek;
+$('m-quick-peek').onclick = actions.quickPeek;
+$('btn-recenter').onclick = actions.recenter;
+$('m-recenter').onclick = actions.recenter;
+$('btn-lying').onclick = actions.lyingDown;
+$('m-lying').onclick = actions.lyingDown;
+$('m-reset-horizon').onclick = () => { engine.resetHorizon(); showToast('Horizon Reset'); };
+$('btn-theater-exit').onclick = actions.toggleTheater;
+$('c-theater').onclick = actions.toggleTheater;
+$('m-toggle-theater').onclick = actions.toggleTheater;
+$('btn-wake-hands').onclick = () => hands.wakeHands();
+$('btn-voice').onclick = actions.toggleVoice;
 
-// Radial menu clicks
+// 22-Tile Radial Ring Actions
 document.querySelectorAll('#radial-ring .radial-item').forEach((btn) => {
-  btn.addEventListener('click', () => {
+  btn.onclick = () => {
     const act = btn.dataset.action;
     $('radial-ring').classList.add('hidden');
-    if (act === 'playpause') cinema.togglePlayPause();
+    if (act === 'cinema') {
+      if (cinema.hasMedia) cinema.togglePlayPause();
+      else $('file-video').click();
+    } else if (act === 'notes') panels.spawnStickyNote();
+    else if (act === 'draw') sandbox.setDrawMode(true);
+    else if (act === 'objects') $('objects-bar').classList.toggle('hidden');
+    else if (act === 'game') sandbox.startBalloonGame();
+    else if (act === 'worlds') openSettingsTab('display');
     else if (act === 'theater') actions.toggleTheater();
     else if (act === 'peek') actions.quickPeek();
-    else if (act === 'sbs') actions.toggleSbs();
-    else if (act === 'recenter') actions.recenter();
+    else if (act === 'snapshot') voice.requestSnapshot(panels);
+    else if (act === 'record') voice.toggleRecording();
     else if (act === 'menu') $('menu-panel').classList.remove('hidden');
-  });
+    else if (act === 'close') $('radial-ring').classList.add('hidden');
+    else panels.openPanel(act);
+  };
 });
 
-// Tabs
+// Settings Tabs
 document.querySelectorAll('.tab-btn').forEach((btn) => {
-  btn.addEventListener('click', () => {
-    const tab = btn.dataset.tab;
-    document.querySelectorAll('.tab-btn').forEach((b) => b.classList.toggle('active', b === btn));
-    document.querySelectorAll('.tab-pane').forEach((p) => p.classList.toggle('active', p.dataset.pane === tab));
-  });
+  btn.onclick = () => openSettingsTab(btn.dataset.tab);
 });
 
 // File Loaders
 const openVideoPicker = () => $('file-video').click();
 const openSubPicker = () => $('file-sub').click();
-$('btn-load-movie').addEventListener('click', openVideoPicker);
-$('m-open-file').addEventListener('click', openVideoPicker);
-$('m-open-sub').addEventListener('click', openSubPicker);
-$('m-load-sub-2').addEventListener('click', openSubPicker);
-$('m-clear-sub').addEventListener('click', () => {
-  cinema.clearSubtitles();
-  showToast('Subtitles Cleared');
-});
+$('btn-load-movie').onclick = openVideoPicker;
+$('m-open-file').onclick = openVideoPicker;
+$('m-open-sub').onclick = openSubPicker;
+$('m-load-sub-2').onclick = openSubPicker;
+$('m-open-photos').onclick = () => {
+  $('menu-panel').classList.add('hidden');
+  panels.openPanel('photos');
+};
+$('m-clear-sub').onclick = () => { cinema.clearSubtitles(); showToast('Subtitles Cleared'); };
 
-$('file-video').addEventListener('change', (e) => {
+$('file-video').onchange = (e) => {
   const file = e.target.files?.[0];
   if (file) {
     cinema.loadLocalFile(file);
     $('menu-panel').classList.add('hidden');
   }
   e.target.value = '';
-});
+};
 
-$('file-sub').addEventListener('change', async (e) => {
+$('file-sub').onchange = async (e) => {
   const file = e.target.files?.[0];
   if (file) {
     const text = await file.text();
     cinema.loadSubtitlesText(text, file.name);
   }
   e.target.value = '';
-});
+};
 
-$('m-load-url').addEventListener('click', () => {
+$('m-load-url').onclick = () => {
   const url = $('m-stream-url').value;
   if (url) {
     cinema.loadStreamUrl(url);
     $('menu-panel').classList.add('hidden');
   }
-});
+};
 
-$('m-resume-yes').addEventListener('click', () => {
-  if (pendingResumeSec > 0) {
-    cinema.video.currentTime = pendingResumeSec;
-  }
+$('m-resume-yes').onclick = () => {
+  if (pendingResumeSec > 0) cinema.video.currentTime = pendingResumeSec;
   $('m-resume-banner').classList.add('hidden');
-});
-$('m-resume-no').addEventListener('click', () => {
-  $('m-resume-banner').classList.add('hidden');
-});
+};
+$('m-resume-no').onclick = () => $('m-resume-banner').classList.add('hidden');
 
 // Cinema Transport Bar
-$('c-play').addEventListener('click', () => cinema.togglePlayPause());
-$('c-back').addEventListener('click', () => cinema.seekBy(-10));
-$('c-fwd').addEventListener('click', () => cinema.seekBy(10));
-$('c-seek').addEventListener('pointerdown', () => { seekingDrag = true; });
-$('c-seek').addEventListener('pointerup', () => { seekingDrag = false; });
-$('c-seek').addEventListener('input', (e) => {
-  cinema.seekToFraction(parseFloat(e.target.value) / 1000);
-});
+$('c-play').onclick = () => cinema.togglePlayPause();
+$('c-back').onclick = () => cinema.seekBy(-10);
+$('c-fwd').onclick = () => cinema.seekBy(10);
+$('c-seek').onpointerdown = () => { seekingDrag = true; };
+$('c-seek').onpointerup = () => { seekingDrag = false; };
+$('c-seek').oninput = (e) => cinema.seekToFraction(parseFloat(e.target.value) / 1000);
 
-// Cinema Sliders & Selects
-$('sel-projection').addEventListener('change', (e) => updateCfg({ projection: e.target.value }));
-$('sel-aspect').addEventListener('change', (e) => updateCfg({ aspect: e.target.value }));
-$('chk-eyeswap').addEventListener('change', (e) => updateCfg({ eyeSwap: e.target.checked }));
-$('chk-force2d').addEventListener('change', (e) => updateCfg({ force2D: e.target.checked }));
-
+// Cinema & Optics Bindings
+$('sel-projection').onchange = (e) => updateCfg({ projection: e.target.value });
+$('sel-aspect').onchange = (e) => updateCfg({ aspect: e.target.value });
+$('chk-eyeswap').onchange = (e) => updateCfg({ eyeSwap: e.target.checked });
+$('chk-force2d').onchange = (e) => updateCfg({ force2D: e.target.checked });
 document.querySelectorAll('#speed-pills .pill-btn').forEach((btn) => {
-  btn.addEventListener('click', () => updateCfg({ playbackRate: parseFloat(btn.dataset.speed) }));
+  btn.onclick = () => updateCfg({ playbackRate: parseFloat(btn.dataset.speed) });
 });
 
 const bindSlider = (id, key, parseFn = parseFloat) => {
   $(id).addEventListener('input', (e) => updateCfg({ [key]: parseFn(e.target.value) }));
 };
-
 bindSlider('rng-distance', 'distance');
 bindSlider('rng-size', 'screenSize');
 bindSlider('rng-curve', 'curve');
@@ -454,36 +558,32 @@ bindSlider('rng-contrast', 'contrast');
 bindSlider('rng-saturation', 'saturation');
 bindSlider('rng-gamma', 'gamma');
 bindSlider('rng-passthrough', 'passthroughAlpha');
-
 bindSlider('rng-ipd', 'ipd');
 bindSlider('rng-vrscale', 'vrScale');
 bindSlider('rng-fov', 'fov');
 bindSlider('rng-vignette', 'vignette');
-
 $('rng-ipd').addEventListener('input', () => updateCfg({ lensPreset: 'CUSTOM' }));
 $('rng-vrscale').addEventListener('input', () => updateCfg({ lensPreset: 'CUSTOM' }));
 $('rng-fov').addEventListener('input', () => updateCfg({ lensPreset: 'CUSTOM' }));
 
-// A-B Loop & Sleep Timer
 function refreshAbLabel() {
   const a = cinema.loopA;
   const b = cinema.loopB;
-  if (a === null && b === null) $('val-ab').textContent = 'Inactive';
+  if (a === null && b === null) $('val-ab').textContent = 'A-B Loop: Inactive';
   else if (b === null) $('val-ab').textContent = `A=${fmtTime(a)} (Set B)`;
   else $('val-ab').textContent = `${fmtTime(a)} -> ${fmtTime(b)}`;
 }
-$('btn-ab-a').addEventListener('click', () => { cinema.setLoopPoint('A'); refreshAbLabel(); });
-$('btn-ab-b').addEventListener('click', () => { cinema.setLoopPoint('B'); refreshAbLabel(); });
-$('btn-ab-clear').addEventListener('click', () => { cinema.setLoopPoint('clear'); refreshAbLabel(); });
-
-$('sel-sleep').addEventListener('change', (e) => {
+$('btn-ab-a').onclick = () => { cinema.setLoopPoint('A'); refreshAbLabel(); };
+$('btn-ab-b').onclick = () => { cinema.setLoopPoint('B'); refreshAbLabel(); };
+$('btn-ab-clear').onclick = () => { cinema.setLoopPoint('clear'); refreshAbLabel(); };
+$('sel-sleep').onchange = (e) => {
   const val = e.target.value;
   cinema.setSleepTimer(val);
   $('val-sleep').textContent = val === '0' ? 'Off' : val === 'end' ? 'End of Video' : `${val} min`;
-});
+};
 
 // Audio & Subtitles
-$('sel-eq').addEventListener('change', (e) => updateCfg({ eqPreset: e.target.value }));
+$('sel-eq').onchange = (e) => updateCfg({ eqPreset: e.target.value });
 bindSlider('rng-volboost', 'volumeBoost');
 bindSlider('rng-bass', 'bassBoost');
 bindSlider('rng-bt', 'btLatencyMs', (v) => parseInt(v, 10));
@@ -492,86 +592,102 @@ bindSlider('rng-suby', 'subOffsetY');
 bindSlider('rng-subbg', 'subBoxOpacity');
 bindSlider('rng-subsync', 'subSyncSec');
 
-// Input & Comfort
-$('chk-hands').addEventListener('change', (e) => updateCfg({ handTracking: e.target.checked }));
-$('chk-twohands').addEventListener('change', (e) => updateCfg({ numHands: e.target.checked ? 2 : 1 }));
-$('chk-skeleton').addEventListener('change', (e) => updateCfg({ showSkeleton: e.target.checked }));
-$('chk-micro').addEventListener('change', (e) => updateCfg({ microgestures: e.target.checked }));
-$('chk-autosleep').addEventListener('change', (e) => updateCfg({ autoSleepHands: e.target.checked }));
-$('chk-gazedwell').addEventListener('change', (e) => updateCfg({ gazeDwell: e.target.checked }));
+// Hands & Input Tab
+$('chk-hands').onchange = (e) => updateCfg({ handTracking: e.target.checked });
+$('chk-twohands').onchange = (e) => updateCfg({ numHands: e.target.checked ? 2 : 1 });
+$('chk-skeleton').onchange = (e) => updateCfg({ showSkeleton: e.target.checked });
+$('chk-swaphands').onchange = (e) => updateCfg({ swapHands: e.target.checked });
+$('chk-micro').onchange = (e) => updateCfg({ microgestures: e.target.checked });
+$('chk-autosleep').onchange = (e) => updateCfg({ autoSleepHands: e.target.checked });
+$('chk-gazedwell').onchange = (e) => updateCfg({ gazeDwell: e.target.checked });
 bindSlider('rng-warmth', 'warmth');
 bindSlider('rng-brightness', 'brightness');
 
-// Spatial AR Browser
-$('b-open-ar').addEventListener('click', () => {
-  const url = $('b-url').value.trim();
-  if (!url) return;
-  if (cfg.sbsMode) {
-    showToast('AR Browser card is Mono mode only');
-    return;
-  }
-  engine.openArWebCard(url, 'AR Web');
+$('m-voice-mic').onclick = actions.toggleVoice;
+$('m-sound-test').onclick = () => voice.playSoundTest();
+$('m-open-guide').onclick = () => {
   $('menu-panel').classList.add('hidden');
-});
-$('b-close-ar').addEventListener('click', () => engine.closeArWebCard());
+  panels.openPanel('guide');
+};
+$('m-launch-tut').onclick = () => {
+  $('menu-panel').classList.add('hidden');
+  voice.launchTutorial(() => actions.openRadialMenu(window.innerWidth * 0.5, window.innerHeight * 0.5));
+};
 
-// Voice Command Recognition (mapped to shared/vr-presets.json voiceCommands)
-let recognition = null;
-let listeningVoice = false;
-function handleVoiceTranscript(text) {
-  const t = text.toLowerCase().trim();
-  for (const [cmd, phrases] of Object.entries(presets.voiceCommands || {})) {
-    if (phrases.some((p) => t.includes(p))) {
-      if (cmd === 'play') cinema.play();
-      else if (cmd === 'pause') cinema.pause();
-      else if (cmd === 'forward') cinema.seekBy(10);
-      else if (cmd === 'back') cinema.seekBy(-10);
-      else if (cmd === 'recenter') actions.recenter();
-      else if (cmd === 'lying down') actions.lyingDown();
-      else if (cmd === 'theater') actions.toggleTheater();
-      else if (cmd === 'peek') actions.quickPeek();
-      else if (cmd === 'room') applyWorld('room');
-      else if (cmd === 'cinema') applyWorld('cinema');
-      else if (cmd === 'space') applyWorld('space');
-      else if (cmd === 'black') applyWorld('amoled');
-      else if (cmd === 'vr mode') actions.toggleSbs();
-      showToast(`Voice: ${cmd}`);
-      return;
-    }
-  }
-}
-
-$('btn-voice').addEventListener('click', () => {
-  const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
-  if (!SR) {
-    showToast('SpeechRecognition unavailable in this browser');
-    return;
-  }
-  if (listeningVoice && recognition) {
-    recognition.stop();
-    return;
-  }
-  recognition = new SR();
-  recognition.continuous = true;
-  recognition.interimResults = false;
-  recognition.lang = 'en-US';
-  recognition.onresult = (ev) => {
-    const last = ev.results[ev.results.length - 1];
-    if (last?.isFinal) {
-      handleVoiceTranscript(last[0].transcript);
-    }
+// Workspace & Capture Tab + Floating Sandbox Bars
+$('w-layout-free').onclick = () => {
+  updateCfg({ workspaceLayout: 'free' });
+  showToast('Free-Float Layout');
+};
+$('w-layout-car').onclick = () => {
+  updateCfg({ workspaceLayout: 'carousel' });
+  panels._reflowCarousel();
+  showToast('Carousel Auto-Snap');
+};
+$('w-bring-all').onclick = () => panels.bringAllHere();
+$('w-reset-layout').onclick = () => panels.resetLayout();
+$('w-add-note').onclick = () => {
+  $('menu-panel').classList.add('hidden');
+  panels.spawnStickyNote();
+};
+document.querySelectorAll('.w-open').forEach((b) => {
+  b.onclick = () => {
+    $('menu-panel').classList.add('hidden');
+    panels.openPanel(b.dataset.panel);
   };
-  recognition.onend = () => {
-    listeningVoice = false;
-    $('btn-voice').classList.remove('active');
-    $('btn-voice').textContent = 'Mic';
-  };
-  recognition.start();
-  listeningVoice = true;
-  $('btn-voice').classList.add('active');
-  $('btn-voice').textContent = 'Listening';
-  showToast('Voice commands listening');
 });
+
+document.querySelectorAll('.obj-spawn').forEach((b) => {
+  b.onclick = () => sandbox.spawnObject(b.dataset.obj);
+});
+$('w-clear-obj').onclick = () => sandbox.clearObjects();
+$('o-clear').onclick = () => sandbox.clearObjects();
+$('o-done').onclick = () => $('objects-bar').classList.add('hidden');
+
+$('w-open-draw').onclick = () => {
+  $('menu-panel').classList.add('hidden');
+  sandbox.setDrawMode(true);
+};
+$('w-clear-draw').onclick = () => sandbox.clearDrawings();
+$('chk-keepdraw').onchange = (e) => updateCfg({ keepDrawings: e.target.checked });
+
+document.querySelectorAll('#draw-bar .swatch').forEach((sw) => {
+  sw.onclick = () => {
+    document.querySelectorAll('#draw-bar .swatch').forEach((s) => s.classList.toggle('active', s === sw));
+    sandbox.setDrawColor(sw.dataset.col);
+  };
+});
+$('d-mode').onclick = (e) => {
+  const next = !sandbox.drawLineMode;
+  sandbox.setDrawLineMode(next);
+  e.currentTarget.textContent = `Mode: ${next ? 'Line' : 'Free'}`;
+};
+$('d-undo').onclick = () => sandbox.undoStroke();
+$('d-clear').onclick = () => sandbox.clearDrawings();
+$('d-keep').onclick = () => updateCfg({ keepDrawings: !cfg.keepDrawings });
+$('d-done').onclick = () => sandbox.setDrawMode(false);
+
+$('w-pop-game').onclick = () => {
+  $('menu-panel').classList.add('hidden');
+  sandbox.startBalloonGame();
+};
+$('g-stop').onclick = () => sandbox.stopBalloonGame(true);
+
+$('w-snapshot').onclick = () => {
+  $('menu-panel').classList.add('hidden');
+  requestAnimationFrame(() => voice.requestSnapshot(panels));
+};
+$('snap-close').onclick = () => $('snapshot-modal').classList.add('hidden');
+$('w-record').onclick = () => {
+  $('menu-panel').classList.add('hidden');
+  voice.toggleRecording();
+};
+$('w-reset-all').onclick = () => {
+  sandbox.clearObjects();
+  sandbox.clearDrawings();
+  resetAllSettings();
+  showToast('All settings reset to default');
+};
 
 // Launch Sequence
 async function launchXR(openMoviePicker = false) {
@@ -590,13 +706,15 @@ async function launchXR(openMoviePicker = false) {
   }
   if (openMoviePicker) {
     openVideoPicker();
+  } else if (!cfg.tutorialDone) {
+    voice.launchTutorial(() => actions.openRadialMenu(window.innerWidth * 0.5, window.innerHeight * 0.5));
   }
 }
 
-$('btn-start-xr').addEventListener('click', () => launchXR(false));
-$('btn-start-movie').addEventListener('click', () => launchXR(true));
+$('btn-start-xr').onclick = () => launchXR(false);
+$('btn-start-movie').onclick = () => launchXR(true);
 
-// Boot presets & initial UI
+// Boot
 await loadPresets();
 renderDynamicLists();
 syncUiFromCfg();

@@ -83,25 +83,39 @@ export const DEFAULT_CFG = {
   handTracking: true,
   numHands: 1,
   showSkeleton: true,
+  swapHands: false,
   microgestures: true,
   autoSleepHands: true,
   gazeDwell: false,
 
+  workspaceLayout: 'free',
+  keepDrawings: true,
+  tutorialDone: false,
+  popBestScore: 0,
+
+  panelLayouts: {},
+  stickyNotes: [],
+  sandboxObjects: [],
+  drawStrokes: [],
   resumeTimes: {}
 };
 
 function loadSavedCfg() {
   try {
     const raw = localStorage.getItem(STORAGE_KEY);
-    if (!raw) return { ...DEFAULT_CFG };
+    if (!raw) return structuredClone(DEFAULT_CFG);
     const parsed = JSON.parse(raw);
     return {
-      ...DEFAULT_CFG,
+      ...structuredClone(DEFAULT_CFG),
       ...parsed,
+      panelLayouts: { ...(parsed.panelLayouts || {}) },
+      stickyNotes: Array.isArray(parsed.stickyNotes) ? parsed.stickyNotes : [],
+      sandboxObjects: Array.isArray(parsed.sandboxObjects) ? parsed.sandboxObjects : [],
+      drawStrokes: Array.isArray(parsed.drawStrokes) ? parsed.drawStrokes : [],
       resumeTimes: { ...(parsed.resumeTimes || {}) }
     };
   } catch {
-    return { ...DEFAULT_CFG };
+    return structuredClone(DEFAULT_CFG);
   }
 }
 
@@ -142,6 +156,17 @@ export function updateCfg(patch, persist = true) {
     emit(changed);
   }
   return changed;
+}
+
+export function resetAllSettings() {
+  try {
+    localStorage.removeItem(STORAGE_KEY);
+  } catch {}
+  const fresh = structuredClone(DEFAULT_CFG);
+  const changed = Object.keys(fresh);
+  Object.assign(cfg, fresh);
+  persistState();
+  emit(changed);
 }
 
 export function applyLensPreset(presetId) {

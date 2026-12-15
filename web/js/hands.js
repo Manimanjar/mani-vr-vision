@@ -107,14 +107,16 @@ export class HandsController {
     this.prevNormDist = 1.0;
     this.freezeUntilMs = 0;
     this.pinchStartMs = 0;
+    this.lastPinchUpMs = 0;
     this.pinchStartX = 0;
     this.pinchStartY = 0;
-    this.pinchMode = 'none'; // 'none' | 'dragPanel' | 'dimmer' | 'ui'
+    this.pinchMode = 'none'; // 'none' | 'dragPanel' | 'dimmer' | 'ui' | 'world'
     this.dragPanelEl = null;
     this.dragPanelStartLeft = 0;
     this.dragPanelStartTop = 0;
     this.dimmerStartAlpha = cfg.passthroughAlpha;
     this.recenterFiredInPinch = false;
+    this.lastPalmSize = 0.14;
 
     // Two-hand scale state
     this.twoHandBaseDist = 0;
@@ -244,6 +246,8 @@ export class HandsController {
         this.actions.quickPeek();
       } else if (k === 'm') {
         this.actions.toggleMenu();
+      } else if (k === 'b') {
+        this.actions.toggleVoice?.();
       }
     });
   }
@@ -454,10 +458,14 @@ export class HandsController {
         if (this.twoHandBaseDist === 0) {
           this.twoHandBaseDist = Math.max(40, d);
           this.twoHandBaseSize = cfg.screenSize;
+          this.actions.onTwoHandScaleStart?.();
         } else {
-          const nextSize = Math.max(0.5, Math.min(2.2, +(this.twoHandBaseSize * (d / this.twoHandBaseDist)).toFixed(2)));
-          updateCfg({ screenSize: nextSize });
-          this.cinema.rebuildGeometry();
+          const factor = d / this.twoHandBaseDist;
+          if (!this.actions.onTwoHandScale?.(factor)) {
+            const nextSize = Math.max(0.5, Math.min(2.2, +(this.twoHandBaseSize * factor).toFixed(2)));
+            updateCfg({ screenSize: nextSize });
+            this.cinema.rebuildGeometry();
+          }
         }
       } else {
         this.twoHandBaseDist = 0;
@@ -466,10 +474,12 @@ export class HandsController {
       this.twoHandBaseDist = 0;
     }
 
-    // Primary Hand Interaction
-    const lm = hands[0];
-    const pts = this.scrPts[0];
+    // Primary Hand Interaction (respects Swap L/R Hands)
+    const primaryIdx = cfg.swapHands && hands.length > 1 ? 1 : 0;
+    const lm = hands[primaryIdx];
+    const pts = this.scrPts[primaryIdx];
     const info = this._classifyHand(lm);
+    this.lastPalmSize = info.palmSize;
 
     // Cursor anchor (midpoint of thumb & index when pinching/closing, else index tip)
     const rawX = info.pinchDist < 0.48 ? (pts[4].x + pts[8].x) * 0.5 : pts[8].x;
@@ -487,13 +497,19 @@ export class HandsController {
       this.cursorY = this.filterY.filter(rawY, nowMs * 0.001);
     }
     this.hasCursor = true;
+    this.actions.onFingertipMove?.(
+      (this.cursorX / Math.max(1, window.innerWidth)) * 2 - 1,
+      -(this.cursorY / Math.max(1, window.innerHeight)) * 2 + 1
+    );
 
-    // Open Palm held 0.45s -> Palm-Anchored Radial Ring
+    // Open Palm held 0.45s -> Palm-Anchored Radial Ring (follows palm smoothly)
     if (info.isOpenPalm && !this.pinching) {
       if (!this.palmStartMs) this.palmStartMs = nowMs;
       if (!this.palmFired && nowMs - this.palmStartMs >= 450) {
         this.palmFired = true;
         this.actions.openRadialMenu(pts[9].x, pts[9].y);
+      } else if (this.palmFired) {
+        this.actions.updateRadialMenu?.(pts[9].x, pts[9].y);
       }
     } else {
       this.palmStartMs = 0;
@@ -556,6 +572,7 @@ export class HandsController {
 
   _onPinchStart(nowMs) {
     this.pinching = true;
+    const isDouble = nowMs - this.lastPinchUpMs < 360;
     this.pinchStartMs = nowMs;
     this.pinchStartX = this.cursorX;
     this.pinchStartY = this.cursorY;
@@ -563,9 +580,18 @@ export class HandsController {
 
     const el = document.elementFromPoint(this.cursorX, this.cursorY);
     const header = el?.closest('.menu-header');
+    const panelGrab = el?.closest('.panel-grab');
     const interactive = isInteractive(el);
 
-    if (header) {
+    if (isDouble && el?.closest('.xr-panel')) {
+      this.actions.onDoublePinch?.(el.closest('.xr-panel'));
+    }
+
+    if (panelGrab) {
+      this.pinchMode = 'grabPanel';
+      this.dragPanelEl = panelGrab.closest('.xr-panel');
+      this.actions.onPanelGrabStart?.(this.dragPanelEl.dataset.panelId, this.cursorX, this.cursorY);
+    } else if (header) {
       this.pinchMode = 'dragPanel';
       this.dragPanelEl = header.closest('#menu-panel');
       const rect = this.dragPanelEl.getBoundingClientRect();
@@ -578,9 +604,15 @@ export class HandsController {
       this.pinchMode = 'ui';
       interactive.click();
     } else {
+      const nx = (this.cursorX / Math.max(1, window.innerWidth)) * 2 - 1;
+      const ny = -(this.cursorY / Math.max(1, window.innerHeight)) * 2 + 1;
+      if (this.actions.onWorldPinchStart?.(nx, ny, this.lastPalmSize, this.cursorX, this.cursorY)) {
+        this.pinchMode = 'world';
+        return;
+      }
       // Check 3D Cinema Screen raycast
-      _ndc.x = (this.cursorX / Math.max(1, window.innerWidth)) * 2 - 1;
-      _ndc.y = -(this.cursorY / Math.max(1, window.innerHeight)) * 2 + 1;
+      _ndc.x = nx;
+      _ndc.y = ny;
       _raycaster.setFromCamera(_ndc, this.engine.camera);
       if (this.cinema.hitTestCinema(_raycaster)) {
         this.pinchMode = 'cinema';
@@ -593,11 +625,17 @@ export class HandsController {
   }
 
   _onPinchHold(nowMs) {
-    if (this.pinchMode === 'dragPanel' && this.dragPanelEl) {
+    if (this.pinchMode === 'grabPanel' && this.dragPanelEl) {
+      this.actions.onPanelGrabMove?.(this.dragPanelEl.dataset.panelId, this.cursorX, this.cursorY);
+    } else if (this.pinchMode === 'dragPanel' && this.dragPanelEl) {
       const dx = this.cursorX - this.pinchStartX;
       const dy = this.cursorY - this.pinchStartY;
       this.dragPanelEl.style.left = `${this.dragPanelStartLeft + dx}px`;
       this.dragPanelEl.style.top = `${this.dragPanelStartTop + dy}px`;
+    } else if (this.pinchMode === 'world') {
+      const nx = (this.cursorX / Math.max(1, window.innerWidth)) * 2 - 1;
+      const ny = -(this.cursorY / Math.max(1, window.innerHeight)) * 2 + 1;
+      this.actions.onWorldPinchMove?.(nx, ny, this.lastPalmSize, this.cursorX, this.cursorY);
     } else if (this.pinchMode === 'dimmer') {
       const dy = this.pinchStartY - this.cursorY;
       if (Math.abs(dy) > 12) {
@@ -612,6 +650,12 @@ export class HandsController {
   }
 
   _onPinchEnd() {
+    if (this.pinchMode === 'world') {
+      this.actions.onWorldPinchEnd?.();
+    } else if (this.pinchMode === 'grabPanel' && this.dragPanelEl) {
+      this.actions.onPanelGrabEnd?.(this.dragPanelEl.dataset.panelId);
+    }
+    this.lastPinchUpMs = performance.now();
     this.pinching = false;
     this.pinchMode = 'none';
     this.dragPanelEl = null;
