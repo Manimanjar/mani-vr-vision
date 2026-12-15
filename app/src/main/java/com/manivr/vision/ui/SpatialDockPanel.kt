@@ -1032,13 +1032,6 @@ class SpatialDockPanel(
         EnvironmentMode.PASSTHROUGH -> "Pass"
     }
 
-    private fun shortInput(mode: InputMode): String = when (mode) {
-        InputMode.HYBRID_AUTO -> "Hybrid"
-        InputMode.HAND_TRACKING -> "Hands"
-        InputMode.GAZE_VOLUME -> "Gaze"
-        InputMode.BLUETOOTH_HID -> "BT HID"
-    }
-
     companion object {
         const val DOCK_PANEL_ID = "spatial_dock"
         const val CINEMA_CONTROLS_PANEL_ID = "cinema_controls"

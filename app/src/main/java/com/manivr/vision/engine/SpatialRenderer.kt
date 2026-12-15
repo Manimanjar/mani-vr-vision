@@ -451,39 +451,41 @@ class SpatialRenderer(
         GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, handVboId)
 
         for (h in 0 until count) {
-            val joints: FloatArray
-            val isRight: Boolean
+            var joints: FloatArray? = null
+            var isRight = true
             synchronized(handLock) {
-                if (h >= handCount) continue
-                joints = handJoints[h]
-                isRight = handIsRight[h]
+                if (h < handCount) {
+                    joints = handJoints[h]
+                    isRight = handIsRight[h]
+                }
             }
+            val handPts = joints ?: continue
 
             var vIdx = 0
             // 42 vertices for 21 bone segments
             for (b in HAND_BONES.indices step 2) {
                 val a = HAND_BONES[b] * 3
                 val bIdx = HAND_BONES[b + 1] * 3
-                handVertArray[vIdx++] = (joints[a] - 0.5f) * 2f * halfW
-                handVertArray[vIdx++] = (0.5f - joints[a + 1]) * 2f * halfH
-                handVertArray[vIdx++] = depth + joints[a + 2] * 0.3f
+                handVertArray[vIdx++] = (handPts[a] - 0.5f) * 2f * halfW
+                handVertArray[vIdx++] = (0.5f - handPts[a + 1]) * 2f * halfH
+                handVertArray[vIdx++] = depth + handPts[a + 2] * 0.3f
 
-                handVertArray[vIdx++] = (joints[bIdx] - 0.5f) * 2f * halfW
-                handVertArray[vIdx++] = (0.5f - joints[bIdx + 1]) * 2f * halfH
-                handVertArray[vIdx++] = depth + joints[bIdx + 2] * 0.3f
+                handVertArray[vIdx++] = (handPts[bIdx] - 0.5f) * 2f * halfW
+                handVertArray[vIdx++] = (0.5f - handPts[bIdx + 1]) * 2f * halfH
+                handVertArray[vIdx++] = depth + handPts[bIdx + 2] * 0.3f
             }
             // 21 vertices for joint dots
             for (j in 0 until 21) {
                 val jIdx = j * 3
-                handVertArray[vIdx++] = (joints[jIdx] - 0.5f) * 2f * halfW
-                handVertArray[vIdx++] = (0.5f - joints[jIdx + 1]) * 2f * halfH
-                handVertArray[vIdx++] = depth + joints[jIdx + 2] * 0.3f
+                handVertArray[vIdx++] = (handPts[jIdx] - 0.5f) * 2f * halfW
+                handVertArray[vIdx++] = (0.5f - handPts[jIdx + 1]) * 2f * halfH
+                handVertArray[vIdx++] = depth + handPts[jIdx + 2] * 0.3f
             }
             // 2 vertices for hand laser from index tip (#8) to pointer cursor
             val idx8 = 8 * 3
-            val ix = (joints[idx8] - 0.5f) * 2f * halfW
-            val iy = (0.5f - joints[idx8 + 1]) * 2f * halfH
-            val iz = depth + joints[idx8 + 2] * 0.3f
+            val ix = (handPts[idx8] - 0.5f) * 2f * halfW
+            val iy = (0.5f - handPts[idx8 + 1]) * 2f * halfH
+            val iz = depth + handPts[idx8 + 2] * 0.3f
             val cursorDist = 2.2f
             val targetX = cursorDist * tan(Math.toRadians(cursorYawOffsetDeg.toDouble())).toFloat()
             val targetY = cursorDist * tan(Math.toRadians(cursorPitchOffsetDeg.toDouble())).toFloat()
@@ -734,30 +736,6 @@ class SpatialRenderer(
         ambilightColor[0] += (rSum * inv - ambilightColor[0]) * lerp
         ambilightColor[1] += (gSum * inv - ambilightColor[1]) * lerp
         ambilightColor[2] += (bSum * inv - ambilightColor[2]) * lerp
-    }
-
-    private fun drawStandbySlate(panel: SpatialPanel) {
-        val surf = panel.surface ?: return
-        try {
-            val canvas: Canvas = surf.lockCanvas(null)
-            canvas.drawColor(Color.rgb(10, 14, 24))
-            val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                color = Color.rgb(90, 200, 255)
-                textAlign = Paint.Align.CENTER
-                textSize = 92f
-            }
-            canvas.drawText("MANI VR VISION", canvas.width * 0.5f, canvas.height * 0.44f, paint)
-            paint.color = Color.rgb(180, 200, 225)
-            paint.textSize = 44f
-            canvas.drawText(
-                "3DoF Spatial Theater Ready  •  120Hz AMOLED",
-                canvas.width * 0.5f,
-                canvas.height * 0.54f,
-                paint
-            )
-            surf.unlockCanvasAndPost(canvas)
-        } catch (_: Exception) {
-        }
     }
 
     private fun recreateEyeFbosIfNeeded() {

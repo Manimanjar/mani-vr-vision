@@ -437,7 +437,7 @@ class HandTrackingController(
                 dst[j * 3 + 1] = lm.y()
                 dst[j * 3 + 2] = lm.z()
             }
-            val label = handedness.getOrNull(i)?.firstOrNull()?.categoryName ?: "Right"
+            val label = handedness.getOrNull(i)?.firstOrNull()?.categoryName() ?: "Right"
             val right = label.equals("Right", ignoreCase = true)
             if (i == 0) isRight0 = right else isRight1 = right
         }
