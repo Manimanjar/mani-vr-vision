@@ -48,6 +48,7 @@ class SpatialBrowserPanel(
 
     private var webView: WebView? = null
     private var urlBar: EditText? = null
+    private var initialLoadUrl: String = "https://m.youtube.com"
     private var desktopMode: Boolean = true
     private var adBlockEnabled: Boolean = true
     private var fullscreenContainer: FrameLayout? = null
@@ -87,6 +88,16 @@ class SpatialBrowserPanel(
             panel.distanceM = 2.35f
         }
         attachIfReady()
+    }
+
+    fun openUrl(url: String, sideBySide: Boolean = false) {
+        showFrontOrSide(sideBySide = sideBySide)
+        urlBar?.post {
+            loadUrlOrSearch(url)
+        }
+        if (webView == null) {
+            initialLoadUrl = url
+        }
     }
 
     fun hide() {
@@ -144,7 +155,7 @@ class SpatialBrowserPanel(
         navBar.addView(SpatialUiStyle.pillButton(ctx, "Reload") { webView?.reload() })
 
         val urlInput = EditText(ctx).apply {
-            setText("https://www.youtube.com")
+            setText(initialLoadUrl)
             setTextColor(Color.WHITE)
             setHintTextColor(Color.GRAY)
             hint = "Enter URL or search..."
@@ -288,7 +299,7 @@ class SpatialBrowserPanel(
                     fsContainer.visibility = View.GONE
                 }
             }
-            loadUrl("https://www.youtube.com")
+            loadUrl(initialLoadUrl)
         }
         webView = wv
 

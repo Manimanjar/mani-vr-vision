@@ -2,8 +2,12 @@ package com.manivr.vision.ui
 
 import android.content.Context
 import android.graphics.Color
+import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.util.Size
 import android.view.Gravity
 import android.view.View
 import android.widget.Button
@@ -18,7 +22,6 @@ import com.manivr.vision.apps.ShizukuAppRunner
 import com.manivr.vision.browser.SpatialBrowserPanel
 import com.manivr.vision.cinema.CinemaPlayerManager
 import com.manivr.vision.engine.EnvironmentMode
-import com.manivr.vision.engine.InputMode
 import com.manivr.vision.engine.ProjectionMode
 import com.manivr.vision.engine.SpatialPanel
 import com.manivr.vision.engine.SpatialRenderer
@@ -36,18 +39,19 @@ class SpatialDockPanel(
     private val onPickSafVideo: () -> Unit,
     private val onPickSafSubtitle: () -> Unit,
     private val onVoiceMicClick: () -> Unit,
-    private val onToggleHands: () -> Unit
+    private val onToggleHands: () -> Boolean,
+    private val onSyncPrimaryInteractive: (Boolean) -> Unit
 ) {
     private val uiHandler = Handler(Looper.getMainLooper())
 
     val dockPanel = SpatialPanel(
         id = DOCK_PANEL_ID,
         yawDeg = 0f,
-        pitchDeg = -22f,
-        distanceM = 2.1f,
-        widthM = 1.72f,
-        heightM = 0.36f,
-        curvatureDeg = 28f,
+        pitchDeg = -18f,
+        distanceM = 1.6f,
+        widthM = 2.0f,
+        heightM = 0.62f,
+        curvatureDeg = 24f,
         visible = true,
         isTransparent = true
     )
@@ -89,18 +93,21 @@ class SpatialDockPanel(
     val cinemaControlsHost: VirtualPanelHost
     val calibrationHost: VirtualPanelHost
     val appsDrawerHost: VirtualPanelHost
+    private var cinemaHomeHost: VirtualPanelHost? = null
 
-    private val allHosts: List<VirtualPanelHost>
+    private var allHosts: List<VirtualPanelHost> = emptyList()
 
     private var playPauseBtn: Button? = null
     private var timeLabel: TextView? = null
     private var seekBar: SeekBar? = null
     private var btSyncLabel: TextView? = null
     private var videoListContainer: LinearLayout? = null
+    private var homeVideosContainer: LinearLayout? = null
     private var recentStreamsContainer: LinearLayout? = null
     private var tracksContainer: LinearLayout? = null
-    private var dockEnvBtn: Button? = null
-    private var dockInputBtn: Button? = null
+    private var dockWorldsBtn: Button? = null
+    private var dockSbsBtn: Button? = null
+    private var dockHandsBtn: Button? = null
     private var dockStatusLabel: TextView? = null
     private var shizukuStatusLabel: TextView? = null
     private var shizukuAppsList: LinearLayout? = null
@@ -122,9 +129,9 @@ class SpatialDockPanel(
         dockHost = VirtualPanelHost(
             appContext = context,
             panel = dockPanel,
-            virtualWidth = 1440,
-            virtualHeight = 320,
-            densityDpi = 220,
+            virtualWidth = 1280,
+            virtualHeight = 400,
+            densityDpi = 200,
             transparentBackground = true
         ) { ctx, _ -> buildDockView(ctx) }
 
@@ -161,6 +168,15 @@ class SpatialDockPanel(
 
         allHosts = listOf(dockHost, cinemaControlsHost, calibrationHost, appsDrawerHost, browserPanel.host)
 
+        cinemaManager.onBeforeVideoAttach = {
+            cinemaHomeHost?.release()
+            onSyncPrimaryInteractive(false)
+        }
+        cinemaManager.onReturnedToHome = {
+            uiHandler.post {
+                attachCinemaHomeIfIdle()
+            }
+        }
         cinemaManager.onPlaybackStateChanged = {
             uiHandler.post {
                 playPauseBtn?.text = if (cinemaManager.isPlaying()) "Pause" else "Play"
@@ -178,15 +194,61 @@ class SpatialDockPanel(
     }
 
     fun attachAllIfReady() {
+        ensureCinemaHomeHost()
         if (dockPanel.surface != null) dockHost.attach()
         if (cinemaControlsPanel.surface != null) cinemaControlsHost.attach()
         if (calibrationPanel.surface != null) calibrationHost.attach()
         if (appsDrawerPanel.surface != null) appsDrawerHost.attach()
         browserPanel.attachIfReady()
         shizukuAppRunner.attachVirtualDisplayIfReady()
-        cinemaManager.attachVideoSurface()
+        if (cinemaManager.isVideoActive) {
+            cinemaHomeHost?.release()
+            onSyncPrimaryInteractive(false)
+            cinemaManager.attachVideoSurface()
+        } else {
+            attachCinemaHomeIfIdle()
+        }
         uiHandler.removeCallbacks(progressTicker)
         uiHandler.post(progressTicker)
+    }
+
+    private fun ensureCinemaHomeHost() {
+        if (cinemaHomeHost != null) return
+        val primary = renderer.getPrimaryPanel() ?: return
+        val homeHost = VirtualPanelHost(
+            appContext = context,
+            panel = primary,
+            virtualWidth = 1280,
+            virtualHeight = 720,
+            densityDpi = 200,
+            transparentBackground = false
+        ) { ctx, host -> buildCinemaHomeView(ctx, host) }
+        cinemaHomeHost = homeHost
+        allHosts = listOf(homeHost, dockHost, cinemaControlsHost, calibrationHost, appsDrawerHost, browserPanel.host)
+    }
+
+    private fun attachCinemaHomeIfIdle() {
+        ensureCinemaHomeHost()
+        val primary = renderer.getPrimaryPanel() ?: return
+        if (!cinemaManager.isVideoActive && primary.surface != null) {
+            cinemaHomeHost?.attach()
+            onSyncPrimaryInteractive(true)
+            refreshHomeVideos()
+        }
+    }
+
+    fun refreshHomeIfIdle() {
+        if (!cinemaManager.isVideoActive) {
+            refreshHomeVideos()
+        }
+    }
+
+    fun refreshDockStates(handsActive: Boolean) {
+        uiHandler.post {
+            dockSbsBtn?.text = if (renderer.config.sbsEnabled) "VR: SBS" else "VR: Mono"
+            dockWorldsBtn?.text = "Worlds: ${shortEnv(renderer.config.environmentMode)}"
+            dockHandsBtn?.text = if (handsActive) "Hands: ON" else "Hands: OFF"
+        }
     }
 
     fun showStatusToast(message: String) {
@@ -228,10 +290,44 @@ class SpatialDockPanel(
 
     fun release() {
         uiHandler.removeCallbacks(progressTicker)
+        cinemaHomeHost?.release()
         dockHost.release()
         cinemaControlsHost.release()
         calibrationHost.release()
         appsDrawerHost.release()
+    }
+
+    private fun dockTileButton(
+        ctx: Context,
+        label: String,
+        accent: Boolean = false,
+        fillColor: Int? = null,
+        onClick: () -> Unit
+    ): Button {
+        val density = ctx.resources.displayMetrics.density
+        val minH = (56f * density).roundToInt()
+        return Button(ctx).apply {
+            text = label
+            textSize = 18f
+            typeface = Typeface.DEFAULT_BOLD
+            isAllCaps = false
+            setTextColor(Color.WHITE)
+            background = GradientDrawable().apply {
+                setColor(fillColor ?: if (accent) Color.rgb(24, 128, 224) else Color.rgb(34, 44, 68))
+                cornerRadius = 18f
+                setStroke(2, Color.argb(120, 94, 224, 255))
+            }
+            setPadding(20, 12, 20, 12)
+            minimumHeight = minH
+            minHeight = minH
+            minWidth = 0
+            minimumWidth = 0
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { setMargins(6, 4, 6, 4) }
+            setOnClickListener { onClick() }
+        }
     }
 
     private fun buildDockView(ctx: Context): View {
@@ -239,19 +335,20 @@ class SpatialDockPanel(
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER
             background = SpatialUiStyle.glassPanelDrawable(
-                fillColor = Color.argb(215, 14, 19, 32),
-                strokeColor = Color.argb(135, 90, 185, 255),
+                fillColor = Color.argb(230, 12, 17, 30),
+                strokeColor = Color.argb(160, 94, 224, 255),
                 radiusPx = 28f
             )
-            setPadding(16, 12, 16, 12)
+            setPadding(18, 14, 18, 14)
         }
 
-        val tilesRow = LinearLayout(ctx).apply {
+        // Row 1 (Big Quest-scale launcher tiles): [Cinema] [YouTube] [Browser] [Apps] [Worlds] [Calibration]
+        val row1 = LinearLayout(ctx).apply {
             orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
+            gravity = Gravity.CENTER
         }
 
-        tilesRow.addView(SpatialUiStyle.pillButton(ctx, "Cinema / Files", accent = true) {
+        row1.addView(dockTileButton(ctx, "Cinema", accent = true) {
             if (cinemaControlsPanel.visible) {
                 cinemaControlsPanel.visible = false
             } else {
@@ -259,11 +356,15 @@ class SpatialDockPanel(
             }
         })
 
-        tilesRow.addView(SpatialUiStyle.pillButton(ctx, "Browser") {
+        row1.addView(dockTileButton(ctx, "YouTube", fillColor = Color.rgb(176, 32, 42)) {
+            browserPanel.openUrl("https://m.youtube.com", sideBySide = false)
+        })
+
+        row1.addView(dockTileButton(ctx, "Browser") {
             browserPanel.toggleVisibility()
         })
 
-        tilesRow.addView(SpatialUiStyle.pillButton(ctx, "Android Apps") {
+        row1.addView(dockTileButton(ctx, "Apps") {
             if (appsDrawerPanel.visible) {
                 appsDrawerPanel.visible = false
             } else {
@@ -271,106 +372,251 @@ class SpatialDockPanel(
             }
         })
 
-        val envBtn = SpatialUiStyle.pillButton(ctx, "Env: ${renderer.config.environmentMode.name}") {
+        val worldsBtn = dockTileButton(ctx, "Worlds: ${shortEnv(renderer.config.environmentMode)}") {
             val next = renderer.cycleEnvironment()
             vrPrefs.save(renderer.config)
-            dockEnvBtn?.text = "Env: ${shortEnv(next)}"
+            dockWorldsBtn?.text = "Worlds: ${shortEnv(next)}"
         }
-        envBtn.text = "Env: ${shortEnv(renderer.config.environmentMode)}"
-        dockEnvBtn = envBtn
-        tilesRow.addView(envBtn)
+        dockWorldsBtn = worldsBtn
+        row1.addView(worldsBtn)
 
-        tilesRow.addView(SpatialUiStyle.pillButton(ctx, "Recenter") {
-            renderer.recenterYaw()
-        })
-
-        tilesRow.addView(SpatialUiStyle.pillButton(ctx, "Lying Down") {
-            renderer.recenterLyingDown()
-        })
-
-        tilesRow.addView(SpatialUiStyle.pillButton(ctx, "Lens Calib") {
+        row1.addView(dockTileButton(ctx, "Calibration") {
             calibrationPanel.visible = !calibrationPanel.visible
             if (calibrationPanel.visible && calibrationPanel.surface != null) {
                 calibrationHost.attach()
             }
         })
+        root.addView(row1)
 
-        val inBtn = SpatialUiStyle.pillButton(ctx, "Input: ${shortInput(renderer.config.inputMode)}") {
-            val modes = InputMode.entries
-            val next = modes[(renderer.config.inputMode.ordinal + 1) % modes.size]
-            val cfg = renderer.config.copy(inputMode = next)
-            renderer.updateConfig(cfg)
-            vrPrefs.save(cfg)
-            dockInputBtn?.text = "Input: ${shortInput(next)}"
-        }
-        dockInputBtn = inBtn
-        tilesRow.addView(inBtn)
-
-        lateinit var autoHideBtn: Button
-        autoHideBtn = SpatialUiStyle.pillButton(ctx, "AutoHide: OFF") {
-            autoHideDuringMovie = !autoHideDuringMovie
-            autoHideBtn.text = if (autoHideDuringMovie) "AutoHide: ON" else "AutoHide: OFF"
-        }
-        tilesRow.addView(autoHideBtn)
-
-        root.addView(tilesRow)
-
-        // Passthrough + Dimmer Slider row
-        val dimmerRow = LinearLayout(ctx).apply {
+        // Row 2 (Controls): [Dimmer Slider 0-100%] [VR SBS / Mono] [Recenter] [Bed Mode] [Hands ON/OFF]
+        val row2 = LinearLayout(ctx).apply {
             orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding(12, 8, 12, 2)
+            gravity = Gravity.CENTER
+            setPadding(8, 10, 8, 2)
         }
-        dimmerRow.addView(SpatialUiStyle.pillButton(ctx, "Passthrough") {
-            val next = if (renderer.config.environmentMode == EnvironmentMode.PASSTHROUGH) {
-                EnvironmentMode.AMOLED_VOID
-            } else {
-                EnvironmentMode.PASSTHROUGH
-            }
-            renderer.setEnvironment(next)
-            vrPrefs.save(renderer.config)
-            dockEnvBtn?.text = "Env: ${shortEnv(next)}"
-        })
 
         val dimLabel = SpatialUiStyle.labelText(
             ctx,
-            "Dimmer: ${(renderer.config.passthroughDimmer * 100).roundToInt()}%"
-        ).apply { setPadding(10, 0, 10, 0) }
-        dimmerRow.addView(dimLabel)
+            "Dim ${(renderer.config.passthroughDimmer * 100).roundToInt()}%",
+            sizeSp = 17f
+        ).apply {
+            typeface = Typeface.DEFAULT_BOLD
+            setPadding(8, 0, 8, 0)
+        }
+        row2.addView(dimLabel)
 
         val dimSeek = SeekBar(ctx).apply {
             max = 100
             progress = (renderer.config.passthroughDimmer * 100).roundToInt()
-            layoutParams = LinearLayout.LayoutParams(420, LinearLayout.LayoutParams.WRAP_CONTENT)
+            layoutParams = LinearLayout.LayoutParams(240, LinearLayout.LayoutParams.WRAP_CONTENT)
+                .apply { setMargins(4, 0, 10, 0) }
             setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
                 override fun onProgressChanged(sb: SeekBar?, p: Int, fromUser: Boolean) {
                     if (fromUser) {
                         val alpha = p / 100f
                         renderer.setPassthroughDimmer(alpha)
                         vrPrefs.save(renderer.config)
-                        dimLabel.text = "Dimmer: $p%"
+                        dimLabel.text = "Dim $p%"
                     }
                 }
                 override fun onStartTrackingTouch(sb: SeekBar?) = Unit
                 override fun onStopTrackingTouch(sb: SeekBar?) = Unit
             })
         }
-        dimmerRow.addView(dimSeek)
-        dimmerRow.addView(SpatialUiStyle.pillButton(ctx, "Voice Mic", accent = true) {
+        row2.addView(dimSeek)
+
+        val sbsBtn = dockTileButton(ctx, if (renderer.config.sbsEnabled) "VR: SBS" else "VR: Mono") {
+            val sbs = renderer.toggleSbsMode()
+            vrPrefs.save(renderer.config)
+            dockSbsBtn?.text = if (sbs) "VR: SBS" else "VR: Mono"
+        }
+        dockSbsBtn = sbsBtn
+        row2.addView(sbsBtn)
+
+        row2.addView(dockTileButton(ctx, "Recenter") {
+            renderer.recenterYaw()
+        })
+
+        row2.addView(dockTileButton(ctx, "Bed Mode") {
+            renderer.recenterLyingDown()
+        })
+
+        val handsBtn = dockTileButton(ctx, "Hands: ON", accent = true) {
+            val active = onToggleHands()
+            dockHandsBtn?.text = if (active) "Hands: ON" else "Hands: OFF"
+        }
+        dockHandsBtn = handsBtn
+        row2.addView(handsBtn)
+
+        row2.addView(dockTileButton(ctx, "Mic") {
             onVoiceMicClick()
         })
-        dimmerRow.addView(SpatialUiStyle.pillButton(ctx, "Hands") {
-            onToggleHands()
-        })
-        val statusTv = SpatialUiStyle.labelText(ctx, "Ready", sizeSp = 11f).apply {
-            setTextColor(Color.rgb(120, 204, 255))
-            setPadding(12, 0, 8, 0)
+
+        root.addView(row2)
+
+        val statusTv = SpatialUiStyle.labelText(ctx, "Ready", sizeSp = 13f).apply {
+            setTextColor(Color.rgb(94, 224, 255))
+            gravity = Gravity.CENTER
+            setPadding(0, 4, 0, 0)
         }
         dockStatusLabel = statusTv
-        dimmerRow.addView(statusTv)
-        root.addView(dimmerRow)
+        root.addView(statusTv)
 
         return root
+    }
+
+    private fun buildCinemaHomeView(ctx: Context, host: VirtualPanelHost): View {
+        val root = LinearLayout(ctx).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(Color.rgb(10, 14, 24))
+            setPadding(28, 22, 28, 22)
+        }
+
+        val header = LinearLayout(ctx).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, 0, 0, 14)
+        }
+        val titleTv = TextView(ctx).apply {
+            text = "MANI VR VISION  •  Spatial IMAX Home"
+            textSize = 24f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(Color.rgb(94, 224, 255))
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        header.addView(titleTv)
+        header.addView(dockTileButton(ctx, "Open YouTube", fillColor = Color.rgb(176, 32, 42)) {
+            browserPanel.openUrl("https://m.youtube.com", sideBySide = false)
+        })
+        header.addView(dockTileButton(ctx, "Open Browser", accent = true) {
+            browserPanel.showFrontOrSide(sideBySide = false)
+        })
+        header.addView(dockTileButton(ctx, "Pick Video File") {
+            onPickSafVideo()
+        })
+        root.addView(header)
+
+        // Direct Stream URL row
+        val urlRow = LinearLayout(ctx).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, 4, 0, 14)
+        }
+        val urlInput = EditText(ctx).apply {
+            hint = "Stream URL (.m3u8 / LAN HTTP / Jellyfin / Plex)..."
+            setTextColor(Color.WHITE)
+            setHintTextColor(Color.GRAY)
+            textSize = 17f
+            setBackgroundColor(Color.rgb(24, 32, 50))
+            setPadding(16, 14, 16, 14)
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            setOnClickListener {
+                host.showSoftKeyboard(this) { url -> cinemaManager.playUrl(url) }
+            }
+        }
+        urlRow.addView(urlInput)
+        urlRow.addView(dockTileButton(ctx, "Keyboard") {
+            host.showSoftKeyboard(urlInput) { url -> cinemaManager.playUrl(url) }
+        })
+        urlRow.addView(dockTileButton(ctx, "Play Stream URL", accent = true) {
+            cinemaManager.playUrl(urlInput.text.toString())
+        })
+        root.addView(urlRow)
+
+        val secRow = LinearLayout(ctx).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        secRow.addView(TextView(ctx).apply {
+            text = "Local Videos (MediaStore)"
+            textSize = 18f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(Color.WHITE)
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        })
+        secRow.addView(dockTileButton(ctx, "Refresh Videos") {
+            refreshHomeVideos()
+        })
+        root.addView(secRow)
+
+        val scroll = ScrollView(ctx).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                0,
+                1f
+            )
+        }
+        val list = LinearLayout(ctx).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(0, 8, 0, 8)
+        }
+        homeVideosContainer = list
+        scroll.addView(list)
+        root.addView(scroll)
+
+        refreshHomeVideos()
+        return root
+    }
+
+    private fun refreshHomeVideos() {
+        val box = homeVideosContainer ?: return
+        val ctx = box.context
+        uiHandler.post {
+            box.removeAllViews()
+            val items = cinemaManager.queryLocalVideos()
+            if (items.isEmpty()) {
+                box.addView(TextView(ctx).apply {
+                    text = "No local videos found yet. Tap 'Pick Video File', 'Open YouTube', or enter a Stream URL above."
+                    textSize = 16f
+                    setTextColor(Color.rgb(185, 200, 224))
+                    setPadding(8, 16, 8, 16)
+                })
+                return@post
+            }
+            for (item in items.take(24)) {
+                val row = LinearLayout(ctx).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    background = SpatialUiStyle.glassPanelDrawable(
+                        fillColor = Color.rgb(20, 27, 44),
+                        strokeColor = Color.argb(80, 94, 224, 255),
+                        radiusPx = 14f
+                    )
+                    setPadding(12, 10, 12, 10)
+                    layoutParams = LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.MATCH_PARENT,
+                        LinearLayout.LayoutParams.WRAP_CONTENT
+                    ).apply { setMargins(0, 6, 0, 6) }
+                }
+
+                val thumb = ImageView(ctx).apply {
+                    layoutParams = LinearLayout.LayoutParams(128, 72).apply { setMargins(0, 0, 16, 0) }
+                    setBackgroundColor(Color.rgb(12, 16, 26))
+                    scaleType = ImageView.ScaleType.CENTER_CROP
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                        runCatching {
+                            setImageBitmap(context.contentResolver.loadThumbnail(item.uri, Size(256, 144), null))
+                        }
+                    }
+                }
+                row.addView(thumb)
+
+                val dur = formatMs(item.durationMs)
+                val res = if (item.width > 0) "${item.width}x${item.height}" else "Video"
+                val info = TextView(ctx).apply {
+                    text = "${item.title}\n${item.folder}  •  $res  •  $dur"
+                    textSize = 16f
+                    setTextColor(Color.WHITE)
+                    layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+                }
+                row.addView(info)
+
+                row.addView(dockTileButton(ctx, "Play", accent = true) {
+                    cinemaManager.playUri(item.uri)
+                })
+                box.addView(row)
+            }
+        }
     }
 
     private fun buildAppsDrawerView(ctx: Context): View {
@@ -500,6 +746,7 @@ class SpatialDockPanel(
         transport.addView(SpatialUiStyle.pillButton(ctx, "-10s") { cinemaManager.seekByMs(-10_000L) })
         transport.addView(SpatialUiStyle.pillButton(ctx, "+10s") { cinemaManager.seekByMs(10_000L) })
         transport.addView(SpatialUiStyle.pillButton(ctx, "+30s") { cinemaManager.seekByMs(30_000L) })
+        transport.addView(SpatialUiStyle.pillButton(ctx, "Home") { cinemaManager.stopToHome() })
 
         val tLabel = SpatialUiStyle.labelText(ctx, "00:00 / 00:00").apply {
             setPadding(12, 0, 12, 0)

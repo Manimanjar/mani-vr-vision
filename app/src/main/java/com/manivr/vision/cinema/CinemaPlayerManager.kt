@@ -82,6 +82,12 @@ class CinemaPlayerManager(
     var onPlaybackStateChanged: (() -> Unit)? = null
     var onTracksChanged: (() -> Unit)? = null
     var onError: ((String) -> Unit)? = null
+    var onBeforeVideoAttach: (() -> Unit)? = null
+    var onReturnedToHome: (() -> Unit)? = null
+
+    @Volatile
+    var isVideoActive: Boolean = false
+        private set
 
     init {
         renderer.addSecondaryPanel(subtitlePanel)
@@ -138,6 +144,7 @@ class CinemaPlayerManager(
     }
 
     fun attachVideoSurface() {
+        if (!isVideoActive) return
         val primary = renderer.getPrimaryPanel() ?: return
         val surf = primary.surface ?: return
         player?.setVideoSurface(surf)
@@ -156,6 +163,8 @@ class CinemaPlayerManager(
     }
 
     fun playUri(uri: Uri, saveToRecents: Boolean = false) {
+        onBeforeVideoAttach?.invoke()
+        isVideoActive = true
         val exo = ensurePlayer()
         attachVideoSurface()
         currentMediaUri = uri
@@ -168,6 +177,14 @@ class CinemaPlayerManager(
         exo.prepare()
         exo.playWhenReady = true
         drawSubtitleText("")
+    }
+
+    fun stopToHome() {
+        isVideoActive = false
+        player?.stop()
+        player?.clearVideoSurface()
+        drawSubtitleText("")
+        onReturnedToHome?.invoke()
     }
 
     fun playUrl(url: String) {

@@ -37,7 +37,13 @@ class HybridInputManager(
     var dwellEnabled: Boolean = false
 
     @Volatile
-    var dwellDurationMs: Long = 1100L
+    var gazeDwellDurationMs: Long = 900L
+
+    @Volatile
+    var handDwellDurationMs: Long = 600L
+
+    @Volatile
+    var isPrimaryInteractive: Boolean = true
 
     private val rayOrigin = floatArrayOf(0f, 0f, 0f)
     private val baseRayDir = floatArrayOf(0f, 0f, -1f)
@@ -57,6 +63,10 @@ class HybridInputManager(
 
     private var activePinchPanelId: String? = null
     private var wasPinching: Boolean = false
+    private var handActive: Boolean = false
+    private var handDwellPanelId: String? = null
+    private var handDwellStartMs: Long = 0L
+    private var handDwellTriggered: Boolean = false
     private var volumeDownDownTimeMs: Long = 0L
     private var volumeDownLongHandled: Boolean = false
 
@@ -82,13 +92,38 @@ class HybridInputManager(
         mainHandler.removeCallbacks(dwellTicker)
     }
 
-    fun onHandPointerUpdate(yawOffsetDeg: Float, pitchOffsetDeg: Float, pinching: Boolean) {
+    fun onHandPointerUpdate(
+        yawOffsetDeg: Float,
+        pitchOffsetDeg: Float,
+        pinching: Boolean,
+        handDetected: Boolean
+    ) {
+        handActive = handDetected
+        if (!handDetected) {
+            renderer.cursorYawOffsetDeg = 0f
+            renderer.cursorPitchOffsetDeg = 0f
+            handDwellPanelId = null
+            handDwellTriggered = false
+            if (wasPinching) {
+                val target = activePinchPanelId?.let { renderer.getPanel(it) }
+                if (target != null) {
+                    target.intersectRay(rayOrigin, getHandPointerDir3(), handHitUv)
+                    dispatchPanelTouch(target, handHitUv[0], handHitUv[1], MotionEvent.ACTION_UP)
+                }
+                activePinchPanelId = null
+            }
+            wasPinching = false
+            return
+        }
+
         renderer.cursorYawOffsetDeg = yawOffsetDeg.coerceIn(-35f, 35f)
         renderer.cursorPitchOffsetDeg = pitchOffsetDeg.coerceIn(-25f, 25f)
 
         val handDir = getHandPointerDir3()
-        val panel = renderer.raycastClosestPanel(rayOrigin, handDir, handHitUv)
+        val panel = renderer.raycastClosestPanel(rayOrigin, handDir, handHitUv, includePrimary = isPrimaryInteractive)
         if (pinching && !wasPinching) {
+            handDwellPanelId = null
+            renderer.gazeDwellProgress = 0f
             activePinchPanelId = panel?.id
             if (panel != null) {
                 dispatchPanelTouch(panel, handHitUv[0], handHitUv[1], MotionEvent.ACTION_DOWN)
@@ -105,6 +140,29 @@ class HybridInputManager(
                 dispatchPanelTouch(target, handHitUv[0], handHitUv[1], MotionEvent.ACTION_UP)
             }
             activePinchPanelId = null
+        } else if (!pinching) {
+            // Point-and-Dwell (0.6s radial progress ring on cursor to click)
+            if (panel == null) {
+                handDwellPanelId = null
+                handDwellTriggered = false
+                renderer.gazeDwellProgress = 0f
+            } else {
+                val now = System.currentTimeMillis()
+                if (panel.id != handDwellPanelId) {
+                    handDwellPanelId = panel.id
+                    handDwellStartMs = now
+                    handDwellTriggered = false
+                    renderer.gazeDwellProgress = 0f
+                } else if (!handDwellTriggered) {
+                    val progress = ((now - handDwellStartMs).toFloat() / handDwellDurationMs).coerceIn(0f, 1f)
+                    renderer.gazeDwellProgress = progress
+                    if (progress >= 1f) {
+                        handDwellTriggered = true
+                        renderer.gazeDwellProgress = 0f
+                        dispatchPanelTap(panel, handHitUv[0], handHitUv[1])
+                    }
+                }
+            }
         }
         wasPinching = pinching
     }
@@ -330,8 +388,10 @@ class HybridInputManager(
     private fun updateDwell() {
         val mode = renderer.config.inputMode
         val allowDwell = dwellEnabled || mode == InputMode.GAZE_VOLUME
-        if (!allowDwell || renderer.showHandRay) {
-            renderer.gazeDwellProgress = 0f
+        if (!allowDwell || handActive || renderer.showHandRay) {
+            if (!handActive) {
+                renderer.gazeDwellProgress = 0f
+            }
             dwellPanelId = null
             return
         }
@@ -355,7 +415,7 @@ class HybridInputManager(
 
         if (!dwellTriggered) {
             val elapsed = now - dwellStartMs
-            val progress = (elapsed.toFloat() / dwellDurationMs).coerceIn(0f, 1f)
+            val progress = (elapsed.toFloat() / gazeDwellDurationMs).coerceIn(0f, 1f)
             renderer.gazeDwellProgress = progress
             if (progress >= 1f) {
                 dwellTriggered = true
@@ -383,7 +443,12 @@ class HybridInputManager(
     }
 
     private fun raycastActivePointer(outUv: FloatArray): SpatialPanel? {
-        return renderer.raycastClosestPanel(rayOrigin, getPointerDir3(), outUv)
+        return renderer.raycastClosestPanel(
+            rayOrigin,
+            getPointerDir3(),
+            outUv,
+            includePrimary = isPrimaryInteractive
+        )
     }
 
     private fun getPointerDir3(): FloatArray {

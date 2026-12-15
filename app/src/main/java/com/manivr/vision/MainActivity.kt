@@ -18,6 +18,7 @@ import android.view.WindowManager
 import android.widget.Button
 import android.widget.FrameLayout
 import android.widget.LinearLayout
+import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
@@ -59,6 +60,11 @@ class MainActivity : AppCompatActivity() {
     private lateinit var overlayBar: LinearLayout
     private lateinit var btnSbsMono: Button
     private lateinit var btnEnv: Button
+    private lateinit var hudStatusPill: TextView
+
+    private var lastHandCount: Int = 0
+    private var lastHandFps: Int = 0
+    private var lastHandStatus: String = "Idle"
 
     private val rayOrigin = floatArrayOf(0f, 0f, 0f)
     private val rayDir = floatArrayOf(0f, 0f, -1f)
@@ -66,19 +72,16 @@ class MainActivity : AppCompatActivity() {
     private var activeTouchPanelId: String? = null
 
     private val uiHandler = Handler(Looper.getMainLooper())
-    private val hideOverlayRunnable = Runnable {
-        overlayBar.animate().alpha(0f).setDuration(250).withEndAction {
-            overlayBar.visibility = View.GONE
-        }.start()
-    }
+    private val hideOverlayRunnable = Runnable { hideOverlayNow() }
 
     private val permissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
     ) { _ ->
         spatialRenderer.syncPassthroughPowerState()
-        if (vrConfig.inputMode == InputMode.HAND_TRACKING) {
+        if (shouldAutoStartHands()) {
             handTrackingController.start()
         }
+        dockPanel.refreshHomeIfIdle()
     }
 
     private val safVideoPicker = registerForActivityResult(
@@ -127,7 +130,10 @@ class MainActivity : AppCompatActivity() {
             onPickSafVideo = { safVideoPicker.launch(arrayOf("video/*", "application/octet-stream")) },
             onPickSafSubtitle = { safSubtitlePicker.launch(arrayOf("*/*")) },
             onVoiceMicClick = { voiceCommandController.startListening() },
-            onToggleHands = { toggleHandTracking() }
+            onToggleHands = { toggleHandTracking() },
+            onSyncPrimaryInteractive = { interactive ->
+                hybridInputManager.isPrimaryInteractive = interactive
+            }
         )
 
         hybridInputManager = HybridInputManager(
@@ -147,12 +153,18 @@ class MainActivity : AppCompatActivity() {
             renderer = spatialRenderer,
             passthroughController = passthroughController,
             isVideoPlaying = { cinemaManager.isPlaying() },
-            onPointerUpdate = { yawOff, pitchOff, pinching ->
-                hybridInputManager.onHandPointerUpdate(yawOff, pitchOff, pinching)
+            onPointerUpdate = { yawOff, pitchOff, pinching, detected ->
+                hybridInputManager.onHandPointerUpdate(yawOff, pitchOff, pinching, detected)
             },
             onTwoHandScale = { delta -> hybridInputManager.onTwoHandScale(delta) },
             onOpenPalmDockToggle = { dockPanel.toggleDockVisibility() },
-            onStatusChanged = { msg -> dockPanel.showStatusToast(msg) }
+            onHudState = { count, fps, status ->
+                lastHandCount = count
+                lastHandFps = fps
+                lastHandStatus = status
+                updateHudPillText()
+                dockPanel.showStatusToast("Hands: $status ($count) · ${fps}fps")
+            }
         )
         hybridInputManager.handTrackingController = handTrackingController
 
@@ -176,6 +188,7 @@ class MainActivity : AppCompatActivity() {
         spatialRenderer.onGlSurfaceReady = {
             uiHandler.post {
                 dockPanel.attachAllIfReady()
+                dockPanel.refreshDockStates(handTrackingController.isEnabled && !handTrackingController.isSleeping)
             }
         }
 
@@ -184,7 +197,6 @@ class MainActivity : AppCompatActivity() {
         if (vrConfig.lock120Hz) {
             lockPreferred120HzDisplayMode()
         }
-        updateDisplayRotation()
 
         glSurfaceView = GLSurfaceView(this).apply {
             setEGLContextClientVersion(3)
@@ -202,6 +214,20 @@ class MainActivity : AppCompatActivity() {
                     FrameLayout.LayoutParams.MATCH_PARENT
                 )
             )
+
+            hudStatusPill = buildHudStatusPill()
+            addView(
+                hudStatusPill,
+                FrameLayout.LayoutParams(
+                    FrameLayout.LayoutParams.WRAP_CONTENT,
+                    FrameLayout.LayoutParams.WRAP_CONTENT,
+                    Gravity.TOP or Gravity.START
+                ).apply {
+                    val m = dp(10)
+                    setMargins(m, m, m, m)
+                }
+            )
+
             overlayBar = buildCornerOverlay()
             addView(
                 overlayBar,
@@ -217,24 +243,56 @@ class MainActivity : AppCompatActivity() {
         }
         setContentView(root)
 
+        updateDisplayRotation()
+        updateHudPillText()
         showOverlayTemporarily()
         requestRequiredPermissions()
     }
 
-    private fun toggleHandTracking() {
-        if (handTrackingController.isEnabled && !handTrackingController.isSleeping) {
+    private fun shouldAutoStartHands(): Boolean {
+        val mode = vrConfig.inputMode
+        return mode == InputMode.HAND_TRACKING || mode == InputMode.HYBRID_AUTO
+    }
+
+    private fun toggleHandTracking(): Boolean {
+        return if (handTrackingController.isEnabled && !handTrackingController.isSleeping) {
             handTrackingController.stop()
             dockPanel.showStatusToast("Hands: Off")
+            false
         } else {
             handTrackingController.wakeHands()
+            true
+        }
+    }
+
+    private fun computeTouchOrGazeRay(event: MotionEvent) {
+        if (!spatialRenderer.config.sbsEnabled && glSurfaceView.width > 0 && glSurfaceView.height > 0) {
+            spatialRenderer.unprojectScreenTouchToRay(
+                touchX = event.x,
+                touchY = event.y,
+                viewW = glSurfaceView.width,
+                viewH = glSurfaceView.height,
+                outOrigin = rayOrigin,
+                outDir = rayDir
+            )
+        } else {
+            rayOrigin[0] = 0f
+            rayOrigin[1] = 0f
+            rayOrigin[2] = 0f
+            orientationTracker.getForwardRay(rayDir)
         }
     }
 
     private fun handleSurfaceTouch(event: MotionEvent): Boolean {
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
-                orientationTracker.getForwardRay(rayDir)
-                val hitPanel = spatialRenderer.raycastClosestPanel(rayOrigin, rayDir, hitUv)
+                computeTouchOrGazeRay(event)
+                val hitPanel = spatialRenderer.raycastClosestPanel(
+                    rayOrigin,
+                    rayDir,
+                    hitUv,
+                    includePrimary = hybridInputManager.isPrimaryInteractive
+                )
                 activeTouchPanelId = hitPanel?.id
                 if (hitPanel != null) {
                     dispatchTouchToPanel(hitPanel.id, hitUv[0], hitUv[1], MotionEvent.ACTION_DOWN)
@@ -244,7 +302,7 @@ class MainActivity : AppCompatActivity() {
                 val targetId = activeTouchPanelId
                 if (targetId != null) {
                     val panel = spatialRenderer.getPanel(targetId)
-                    orientationTracker.getForwardRay(rayDir)
+                    computeTouchOrGazeRay(event)
                     if (panel != null && panel.intersectRay(rayOrigin, rayDir, hitUv)) {
                         dispatchTouchToPanel(targetId, hitUv[0], hitUv[1], MotionEvent.ACTION_MOVE)
                     }
@@ -255,11 +313,15 @@ class MainActivity : AppCompatActivity() {
                 activeTouchPanelId = null
                 if (targetId != null) {
                     val panel = spatialRenderer.getPanel(targetId)
-                    orientationTracker.getForwardRay(rayDir)
+                    computeTouchOrGazeRay(event)
                     panel?.intersectRay(rayOrigin, rayDir, hitUv)
                     dispatchTouchToPanel(targetId, hitUv[0], hitUv[1], event.actionMasked)
                 } else if (event.actionMasked == MotionEvent.ACTION_UP) {
-                    showOverlayTemporarily()
+                    if (overlayBar.visibility == View.VISIBLE) {
+                        hideOverlayNow()
+                    } else {
+                        showOverlayTemporarily()
+                    }
                 }
             }
         }
@@ -275,7 +337,10 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
-        if (hybridInputManager.handleKeyDown(keyCode, event)) return true
+        if (hybridInputManager.handleKeyDown(keyCode, event)) {
+            updateHudPillText()
+            return true
+        }
         return super.onKeyDown(keyCode, event)
     }
 
@@ -287,6 +352,27 @@ class MainActivity : AppCompatActivity() {
     override fun dispatchGenericMotionEvent(ev: MotionEvent?): Boolean {
         if (ev != null && hybridInputManager.handleGenericMotionEvent(ev)) return true
         return super.dispatchGenericMotionEvent(ev)
+    }
+
+    private fun buildHudStatusPill(): TextView {
+        val bg = GradientDrawable().apply {
+            setColor(Color.argb(165, 10, 14, 24))
+            cornerRadius = dp(10).toFloat()
+            setStroke(dp(1), Color.argb(110, 94, 224, 255))
+        }
+        return TextView(this).apply {
+            background = bg
+            setTextColor(Color.rgb(215, 245, 255))
+            textSize = 11f
+            val ph = dp(10)
+            val pv = dp(5)
+            setPadding(ph, pv, ph, pv)
+        }
+    }
+
+    private fun updateHudPillText() {
+        val modeLabel = if (spatialRenderer.config.sbsEnabled) "SBS" else "Mono"
+        hudStatusPill.text = "Hands: $lastHandStatus ($lastHandCount) · ${lastHandFps}fps | Mode: $modeLabel"
     }
 
     private fun buildCornerOverlay(): LinearLayout {
@@ -308,6 +394,8 @@ class MainActivity : AppCompatActivity() {
             vrConfig = spatialRenderer.config
             vrPrefs.save(vrConfig)
             btnSbsMono.text = if (sbs) "SBS" else "Mono"
+            updateHudPillText()
+            dockPanel.refreshDockStates(handTrackingController.isEnabled && !handTrackingController.isSleeping)
             scheduleOverlayHide()
         }
 
@@ -326,6 +414,7 @@ class MainActivity : AppCompatActivity() {
             vrConfig = spatialRenderer.config
             vrPrefs.save(vrConfig)
             btnEnv.text = shortEnvLabel(next)
+            dockPanel.refreshDockStates(handTrackingController.isEnabled && !handTrackingController.isSleeping)
             scheduleOverlayHide()
         }
 
@@ -381,6 +470,13 @@ class MainActivity : AppCompatActivity() {
         scheduleOverlayHide()
     }
 
+    private fun hideOverlayNow() {
+        uiHandler.removeCallbacks(hideOverlayRunnable)
+        overlayBar.animate().alpha(0f).setDuration(200).withEndAction {
+            overlayBar.visibility = View.GONE
+        }.start()
+    }
+
     private fun scheduleOverlayHide() {
         uiHandler.removeCallbacks(hideOverlayRunnable)
         uiHandler.postDelayed(hideOverlayRunnable, OVERLAY_AUTO_HIDE_MS)
@@ -394,6 +490,8 @@ class MainActivity : AppCompatActivity() {
             windowManager.defaultDisplay.rotation
         }
         orientationTracker.setDisplayRotation(rotation)
+        passthroughController.displayRotation = rotation
+        handTrackingController.displayRotation = rotation
     }
 
     override fun onResume() {
@@ -403,7 +501,7 @@ class MainActivity : AppCompatActivity() {
         orientationTracker.start()
         spatialRenderer.syncPassthroughPowerState()
         hybridInputManager.start()
-        if (vrConfig.inputMode == InputMode.HAND_TRACKING) {
+        if (shouldAutoStartHands()) {
             handTrackingController.start()
         }
         glSurfaceView.onResume()

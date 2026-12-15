@@ -385,4 +385,43 @@ void main() {
 """
         }
     }
+
+    class HandSkeletonShader {
+        val program = linkProgram(VERTEX_SRC, FRAGMENT_SRC)
+        val uMvpMatrix = GLES30.glGetUniformLocation(program, "uMvpMatrix")
+        val uColor = GLES30.glGetUniformLocation(program, "uColor")
+        val uPointSize = GLES30.glGetUniformLocation(program, "uPointSize")
+        val uIsPoint = GLES30.glGetUniformLocation(program, "uIsPoint")
+
+        fun release() = GLES30.glDeleteProgram(program)
+
+        companion object {
+            private const val VERTEX_SRC = """#version 300 es
+layout(location = 0) in vec3 aPosition;
+uniform mat4 uMvpMatrix;
+uniform float uPointSize;
+void main() {
+    gl_Position = uMvpMatrix * vec4(aPosition, 1.0);
+    gl_PointSize = uPointSize;
+}
+"""
+            private const val FRAGMENT_SRC = """#version 300 es
+precision mediump float;
+uniform vec4 uColor;
+uniform int uIsPoint;
+out vec4 fragColor;
+void main() {
+    if (uIsPoint == 1) {
+        vec2 c = gl_PointCoord * 2.0 - 1.0;
+        float r2 = dot(c, c);
+        if (r2 > 1.0) discard;
+        float core = 1.0 - smoothstep(0.35, 1.0, r2);
+        fragColor = vec4(mix(uColor.rgb, vec3(1.0), core * 0.45), uColor.a * (1.0 - smoothstep(0.7, 1.0, r2)));
+    } else {
+        fragColor = uColor;
+    }
+}
+"""
+        }
+    }
 }

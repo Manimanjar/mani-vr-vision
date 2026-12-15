@@ -1,0 +1,26 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Sleek VR Visor Silhouette -->
+    <path
+        android:fillColor="#111C38"
+        android:strokeColor="#5EE0FF"
+        android:strokeWidth="3.2"
+        android:pathData="M24,41 C24,35 29,32 36,32 L72,32 C79,32 84,35 84,41 L84,64 C84,71 78,75 71,75 L61,75 C58,75 56,70 54,70 C52,70 50,75 47,75 L37,75 C30,75 24,71 24,64 Z" />
+    <!-- Glowing Visor Inner Trim -->
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#2277B8"
+        android:strokeWidth="1.4"
+        android:pathData="M29,43 C29,39 32,37 37,37 L71,37 C76,37 79,39 79,43 L79,62 C79,67 75,70 70,70 L62,70 C59,70 57,65 54,65 C51,65 49,70 46,70 L38,70 C33,70 29,67 29,62 Z" />
+    <!-- Cyan M Monogram -->
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#5EE0FF"
+        android:strokeWidth="4.2"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:pathData="M37,62 L37,44 L54,57 L71,44 L71,62" />
+</vector>

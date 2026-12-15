@@ -35,6 +35,13 @@ class PassthroughController(private val context: Context) {
     private var selectedSize: Size = Size(1280, 720)
 
     @Volatile
+    var sensorOrientationDeg: Int = 90
+        private set
+
+    @Volatile
+    var displayRotation: Int = Surface.ROTATION_90
+
+    @Volatile
     var dimmerAlpha: Float = 0.85f
         set(value) {
             field = value.coerceIn(0f, 1f)
@@ -45,7 +52,11 @@ class PassthroughController(private val context: Context) {
     private val opening = AtomicBoolean(false)
 
     val aspectRatio: Float
-        get() = selectedSize.width.toFloat() / selectedSize.height.coerceAtLeast(1)
+        get() {
+            val w = selectedSize.width.toFloat().coerceAtLeast(1f)
+            val h = selectedSize.height.toFloat().coerceAtLeast(1f)
+            return maxOf(w, h) / minOf(w, h)
+        }
 
     fun attachSurfaceTexture(surfaceTexture: SurfaceTexture) {
         synchronized(lock) {
@@ -102,6 +113,7 @@ class PassthroughController(private val context: Context) {
         val st = targetSurfaceTexture ?: return
         val cameraId = selectWidestBackCameraId() ?: return
         val chars = cameraManager.getCameraCharacteristics(cameraId)
+        sensorOrientationDeg = chars.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 90
         selectedSize = selectBestSize(chars, 1280, 720)
         st.setDefaultBufferSize(selectedSize.width, selectedSize.height)
 

@@ -1,20 +1,21 @@
 package com.manivr.vision.engine
 
 import android.content.Context
-import android.graphics.Canvas
-import android.graphics.Color
-import android.graphics.Paint
 import android.graphics.SurfaceTexture
 import android.opengl.GLES11Ext
 import android.opengl.GLES30
 import android.opengl.GLSurfaceView
 import android.opengl.Matrix
+import android.view.Surface
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.nio.FloatBuffer
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicBoolean
 import javax.microedition.khronos.egl.EGLConfig
 import javax.microedition.khronos.opengles.GL10
+import kotlin.math.abs
+import kotlin.math.sqrt
 import kotlin.math.tan
 
 class SpatialRenderer(
@@ -37,6 +38,7 @@ class SpatialRenderer(
     private var cinemaShader: GlShaders.CinemaHallShader? = null
     private var barrelShader: GlShaders.BarrelDistortionShader? = null
     private var reticleShader: GlShaders.ReticleAndRayShader? = null
+    private var handSkeletonShader: GlShaders.HandSkeletonShader? = null
 
     // Shared Meshes
     private var fullscreenQuad: GlMesh? = null
@@ -75,10 +77,33 @@ class SpatialRenderer(
     private val modelMatrix = FloatArray(16)
     private val mvpMatrix = FloatArray(16)
     private val tempMatrix = FloatArray(16)
+    private val uvAdjustMatrix = FloatArray(16)
+    private val effectivePassthroughMatrix = FloatArray(16)
     private val identityMatrix = FloatArray(16).apply { Matrix.setIdentityM(this, 0) }
     private val forwardRay = FloatArray(3)
     private val rayOriginZero = floatArrayOf(0f, 0f, 0f)
     private val hitUv = FloatArray(2)
+
+    // Snapshot for Mono touch unprojection (guarded by raySnapshotLock)
+    private val raySnapshotLock = Any()
+    private val snapshotHeadView = FloatArray(16).apply { Matrix.setIdentityM(this, 0) }
+    private val snapshotProj = FloatArray(16).apply { Matrix.setIdentityM(this, 0) }
+
+    // Live hand skeleton buffers (max 2 hands * 21 joints, zero per-frame allocations)
+    private val handLock = Any()
+    private var handCount: Int = 0
+    private val handJoints = Array(2) { FloatArray(63) }
+    private val handIsRight = BooleanArray(2)
+    private val handVertArray = FloatArray(65 * 3) // 42 bone verts + 21 joint verts + 2 laser verts
+    private val handVertBuffer: FloatBuffer = ByteBuffer
+        .allocateDirect(handVertArray.size * 4)
+        .order(ByteOrder.nativeOrder())
+        .asFloatBuffer()
+    private var handVaoId: Int = 0
+    private var handVboId: Int = 0
+
+    @Volatile
+    var isCameraXPassthroughActive: Boolean = false
 
     @Volatile
     var gazeDwellProgress: Float = 0f
@@ -119,6 +144,8 @@ class SpatialRenderer(
         passthroughSurfaceTexture?.release()
         passthroughSurfaceTexture = null
         passthroughTexId = 0
+        handVaoId = 0
+        handVboId = 0
 
         GLES30.glClearColor(0f, 0f, 0f, 1f)
         GLES30.glEnable(GLES30.GL_DEPTH_TEST)
@@ -129,6 +156,8 @@ class SpatialRenderer(
         cinemaShader = GlShaders.CinemaHallShader()
         barrelShader = GlShaders.BarrelDistortionShader()
         reticleShader = GlShaders.ReticleAndRayShader()
+        handSkeletonShader = GlShaders.HandSkeletonShader()
+        initHandSkeletonGlBuffers()
 
         fullscreenQuad = GlMeshes.createFullscreenQuadMesh()
         passthroughQuad = GlMeshes.createFlatQuadMesh(widthM = 2.0f, heightM = 2.0f)
@@ -164,7 +193,6 @@ class SpatialRenderer(
             panel.resetGlStateOnContextLost()
             panel.initGl()
         }
-        drawStandbySlate(primaryPanel)
 
         ambilightFbo = createFbo(4, 4, withDepth = false)
         syncPassthroughPowerState()
@@ -263,6 +291,13 @@ class SpatialRenderer(
         Matrix.translateM(tempMatrix, 0, -ipdOffset, 0f, 0f)
         Matrix.multiplyMM(eyeViewMatrix, 0, tempMatrix, 0, headViewMatrix, 0)
 
+        if (eyeIndex == 0) {
+            synchronized(raySnapshotLock) {
+                System.arraycopy(headViewMatrix, 0, snapshotHeadView, 0, 16)
+                System.arraycopy(projMatrix, 0, snapshotProj, 0, 16)
+            }
+        }
+
         // 1. Environment layer
         when (cfg.environmentMode) {
             EnvironmentMode.AMOLED_VOID -> {
@@ -275,14 +310,15 @@ class SpatialRenderer(
                 renderCinemaHall()
             }
             EnvironmentMode.PASSTHROUGH -> {
-                renderPassthroughBackground()
+                renderPassthroughBackground(aspect)
             }
         }
 
         // 2. Spatial Panels / VR180 / VR360 Screen
         renderSpatialPanels(eyeIndex, cfg)
 
-        // 3. Gaze Reticle & Optional Hand Ray
+        // 3. Live Hand Skeletons + Laser + Gaze Reticle
+        renderHandSkeletons(aspect, cfg)
         renderReticleAndRay()
 
         GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
@@ -317,7 +353,7 @@ class SpatialRenderer(
         mesh.draw()
     }
 
-    private fun renderPassthroughBackground() {
+    private fun renderPassthroughBackground(eyeAspect: Float) {
         val shader = videoShader ?: return
         val quad = passthroughQuad ?: return
         GLES30.glDisable(GLES30.GL_DEPTH_TEST)
@@ -325,8 +361,24 @@ class SpatialRenderer(
 
         Matrix.setIdentityM(modelMatrix, 0)
 
+        // Compute upright rotation + aspect-ratio center-crop around UV (0.5, 0.5)
+        val camAspect = passthroughController.aspectRatio
+        val cropX = if (eyeAspect < camAspect) eyeAspect / camAspect else 1f
+        val cropY = if (eyeAspect > camAspect) camAspect / eyeAspect else 1f
+
+        val rotDeg = computePassthroughUvCompensationDeg()
+
+        Matrix.setIdentityM(uvAdjustMatrix, 0)
+        Matrix.translateM(uvAdjustMatrix, 0, 0.5f, 0.5f, 0f)
+        if (rotDeg != 0f) {
+            Matrix.rotateM(uvAdjustMatrix, 0, rotDeg, 0f, 0f, 1f)
+        }
+        Matrix.scaleM(uvAdjustMatrix, 0, cropX, cropY, 1f)
+        Matrix.translateM(uvAdjustMatrix, 0, -0.5f, -0.5f, 0f)
+        Matrix.multiplyMM(effectivePassthroughMatrix, 0, passthroughTexMatrix, 0, uvAdjustMatrix, 0)
+
         GLES30.glUniformMatrix4fv(shader.uMvpMatrix, 1, false, modelMatrix, 0)
-        GLES30.glUniformMatrix4fv(shader.uTexMatrix, 1, false, passthroughTexMatrix, 0)
+        GLES30.glUniformMatrix4fv(shader.uTexMatrix, 1, false, effectivePassthroughMatrix, 0)
         GLES30.glUniform1i(shader.uEyeIndex, 0)
         GLES30.glUniform1i(shader.uStereoMode, GlShaders.ExternalOESVideoShader.STEREO_MONO)
         GLES30.glUniform1f(shader.uBrightness, passthroughController.dimmerAlpha)
@@ -337,6 +389,143 @@ class SpatialRenderer(
         GLES30.glUniform1i(shader.uTexture, 0)
         quad.draw()
         GLES30.glEnable(GLES30.GL_DEPTH_TEST)
+    }
+
+    private fun computePassthroughUvCompensationDeg(): Float {
+        val rot = passthroughController.displayRotation
+        val is90RotatedInSt = abs(passthroughTexMatrix[0]) < 0.5f
+        if (is90RotatedInSt) {
+            // SurfaceTexture baked portrait 90/270 transform; cancel it to match landscape display
+            return if (rot == Surface.ROTATION_270) {
+                if (passthroughTexMatrix[4] >= 0f) -90f else 90f
+            } else {
+                if (passthroughTexMatrix[4] >= 0f) 90f else -90f
+            }
+        }
+        // Buffer is already landscape-aligned; flip 180 if Camera2 is used in reverse landscape
+        if (!isCameraXPassthroughActive && rot == Surface.ROTATION_270 && passthroughTexMatrix[0] > 0.5f) {
+            return 180f
+        }
+        return 0f
+    }
+
+    private fun initHandSkeletonGlBuffers() {
+        val vaos = IntArray(1)
+        val vbos = IntArray(1)
+        GLES30.glGenVertexArrays(1, vaos, 0)
+        GLES30.glGenBuffers(1, vbos, 0)
+        handVaoId = vaos[0]
+        handVboId = vbos[0]
+
+        GLES30.glBindVertexArray(handVaoId)
+        GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, handVboId)
+        GLES30.glBufferData(GLES30.GL_ARRAY_BUFFER, handVertArray.size * 4, null, GLES30.GL_DYNAMIC_DRAW)
+        GLES30.glEnableVertexAttribArray(0)
+        GLES30.glVertexAttribPointer(0, 3, GLES30.GL_FLOAT, false, 12, 0)
+        GLES30.glBindVertexArray(0)
+    }
+
+    private fun renderHandSkeletons(eyeAspect: Float, cfg: VrConfig) {
+        val shader = handSkeletonShader ?: return
+        if (handVaoId == 0 || handVboId == 0) return
+
+        val count: Int
+        synchronized(handLock) {
+            count = handCount
+            if (count <= 0) return
+        }
+
+        val tanHalfFov = tan(Math.toRadians(cfg.fovDeg * 0.5)).toFloat()
+        val depth = -1.45f
+        val halfH = (-depth) * tanHalfFov
+        val halfW = halfH * maxOf(eyeAspect, passthroughController.aspectRatio)
+
+        GLES30.glEnable(GLES30.GL_BLEND)
+        GLES30.glBlendFunc(GLES30.GL_SRC_ALPHA, GLES30.GL_ONE_MINUS_SRC_ALPHA)
+        GLES30.glDisable(GLES30.GL_DEPTH_TEST)
+        GLES30.glLineWidth(5f)
+
+        GLES30.glUseProgram(shader.program)
+        GLES30.glUniformMatrix4fv(shader.uMvpMatrix, 1, false, projMatrix, 0)
+        GLES30.glBindVertexArray(handVaoId)
+        GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, handVboId)
+
+        for (h in 0 until count) {
+            val joints: FloatArray
+            val isRight: Boolean
+            synchronized(handLock) {
+                if (h >= handCount) continue
+                joints = handJoints[h]
+                isRight = handIsRight[h]
+            }
+
+            var vIdx = 0
+            // 42 vertices for 21 bone segments
+            for (b in HAND_BONES.indices step 2) {
+                val a = HAND_BONES[b] * 3
+                val bIdx = HAND_BONES[b + 1] * 3
+                handVertArray[vIdx++] = (joints[a] - 0.5f) * 2f * halfW
+                handVertArray[vIdx++] = (0.5f - joints[a + 1]) * 2f * halfH
+                handVertArray[vIdx++] = depth + joints[a + 2] * 0.3f
+
+                handVertArray[vIdx++] = (joints[bIdx] - 0.5f) * 2f * halfW
+                handVertArray[vIdx++] = (0.5f - joints[bIdx + 1]) * 2f * halfH
+                handVertArray[vIdx++] = depth + joints[bIdx + 2] * 0.3f
+            }
+            // 21 vertices for joint dots
+            for (j in 0 until 21) {
+                val jIdx = j * 3
+                handVertArray[vIdx++] = (joints[jIdx] - 0.5f) * 2f * halfW
+                handVertArray[vIdx++] = (0.5f - joints[jIdx + 1]) * 2f * halfH
+                handVertArray[vIdx++] = depth + joints[jIdx + 2] * 0.3f
+            }
+            // 2 vertices for hand laser from index tip (#8) to pointer cursor
+            val idx8 = 8 * 3
+            val ix = (joints[idx8] - 0.5f) * 2f * halfW
+            val iy = (0.5f - joints[idx8 + 1]) * 2f * halfH
+            val iz = depth + joints[idx8 + 2] * 0.3f
+            val cursorDist = 2.2f
+            val targetX = cursorDist * tan(Math.toRadians(cursorYawOffsetDeg.toDouble())).toFloat()
+            val targetY = cursorDist * tan(Math.toRadians(cursorPitchOffsetDeg.toDouble())).toFloat()
+            handVertArray[vIdx++] = ix
+            handVertArray[vIdx++] = iy
+            handVertArray[vIdx++] = iz
+            handVertArray[vIdx++] = targetX
+            handVertArray[vIdx++] = targetY
+            handVertArray[vIdx++] = -cursorDist
+
+            handVertBuffer.clear()
+            handVertBuffer.put(handVertArray, 0, vIdx)
+            handVertBuffer.flip()
+            GLES30.glBufferSubData(GLES30.GL_ARRAY_BUFFER, 0, vIdx * 4, handVertBuffer)
+
+            // Cyan for right hand, Magenta for left hand
+            val r = if (isRight) 0.0f else 1.0f
+            val g = if (isRight) 0.90f else 0.25f
+            val bCol = if (isRight) 1.0f else 0.90f
+
+            // Draw bones
+            GLES30.glUniform1i(shader.uIsPoint, 0)
+            GLES30.glUniform4f(shader.uColor, r, g, bCol, 0.85f)
+            GLES30.glDrawArrays(GLES30.GL_LINES, 0, 42)
+
+            // Draw joints
+            GLES30.glUniform1i(shader.uIsPoint, 1)
+            GLES30.glUniform1f(shader.uPointSize, 16f)
+            GLES30.glUniform4f(shader.uColor, r, g, bCol, 0.98f)
+            GLES30.glDrawArrays(GLES30.GL_POINTS, 42, 21)
+
+            // Draw laser ray from primary hand (#0)
+            if (h == 0) {
+                GLES30.glUniform1i(shader.uIsPoint, 0)
+                GLES30.glUniform4f(shader.uColor, 0.35f, 0.94f, 1.0f, 0.72f)
+                GLES30.glDrawArrays(GLES30.GL_LINES, 63, 2)
+            }
+        }
+
+        GLES30.glBindVertexArray(0)
+        GLES30.glEnable(GLES30.GL_DEPTH_TEST)
+        GLES30.glDisable(GLES30.GL_BLEND)
     }
 
     private fun renderSpatialPanels(eyeIndex: Int, cfg: VrConfig) {
@@ -443,7 +632,7 @@ class SpatialRenderer(
         GLES30.glUniformMatrix4fv(shader.uMvpMatrix, 1, false, mvpMatrix, 0)
         GLES30.glUniform1i(shader.uIsRay, 0)
         GLES30.glUniform1f(shader.uProgress, gazeDwellProgress)
-        GLES30.glUniform4f(shader.uColor, 1.0f, 1.0f, 1.0f, 0.90f)
+        GLES30.glUniform4f(shader.uColor, 0.35f, 0.94f, 1.0f, 0.95f)
         rQuad.draw()
 
         GLES30.glEnable(GLES30.GL_DEPTH_TEST)
@@ -639,6 +828,70 @@ class SpatialRenderer(
 
     // --- Public Spatial Controls ---
 
+    fun unprojectScreenTouchToRay(
+        touchX: Float,
+        touchY: Float,
+        viewW: Int,
+        viewH: Int,
+        outOrigin: FloatArray,
+        outDir: FloatArray
+    ) {
+        outOrigin[0] = 0f
+        outOrigin[1] = 0f
+        outOrigin[2] = 0f
+
+        val ndcX = (2f * touchX / viewW.coerceAtLeast(1)) - 1f
+        val ndcY = 1f - (2f * touchY / viewH.coerceAtLeast(1))
+
+        val p0: Float
+        val p5: Float
+        val hv = tempMatrix
+        synchronized(raySnapshotLock) {
+            p0 = snapshotProj[0].let { if (abs(it) < 1e-4f) 1f else it }
+            p5 = snapshotProj[5].let { if (abs(it) < 1e-4f) 1f else it }
+            System.arraycopy(snapshotHeadView, 0, hv, 0, 16)
+        }
+
+        val cx = ndcX / p0
+        val cy = ndcY / p5
+        val cz = -1f
+
+        // headView is orthonormal world->camera; transpose transforms camera->world
+        val wx = hv[0] * cx + hv[1] * cy + hv[2] * cz
+        val wy = hv[4] * cx + hv[5] * cy + hv[6] * cz
+        val wz = hv[8] * cx + hv[9] * cy + hv[10] * cz
+        val invLen = 1f / sqrt(wx * wx + wy * wy + wz * wz).coerceAtLeast(1e-6f)
+        outDir[0] = wx * invLen
+        outDir[1] = wy * invLen
+        outDir[2] = wz * invLen
+    }
+
+    fun updateHandSkeleton(
+        count: Int,
+        joints0: FloatArray?,
+        isRight0: Boolean,
+        joints1: FloatArray?,
+        isRight1: Boolean
+    ) {
+        synchronized(handLock) {
+            handCount = count.coerceIn(0, 2)
+            if (handCount >= 1 && joints0 != null) {
+                System.arraycopy(joints0, 0, handJoints[0], 0, 63)
+                handIsRight[0] = isRight0
+            }
+            if (handCount >= 2 && joints1 != null) {
+                System.arraycopy(joints1, 0, handJoints[1], 0, 63)
+                handIsRight[1] = isRight1
+            }
+        }
+    }
+
+    fun clearHandSkeleton() {
+        synchronized(handLock) {
+            handCount = 0
+        }
+    }
+
     fun getPrimaryPanel(): SpatialPanel? = if (::primaryPanel.isInitialized) primaryPanel else null
 
     fun getPassthroughSurfaceTexture(): SurfaceTexture? = passthroughSurfaceTexture
@@ -749,6 +1002,11 @@ class SpatialRenderer(
         cinemaShader?.release(); cinemaShader = null
         barrelShader?.release(); barrelShader = null
         reticleShader?.release(); reticleShader = null
+        handSkeletonShader?.release(); handSkeletonShader = null
+        if (handVaoId != 0) GLES30.glDeleteVertexArrays(1, intArrayOf(handVaoId), 0)
+        if (handVboId != 0) GLES30.glDeleteBuffers(1, intArrayOf(handVboId), 0)
+        handVaoId = 0
+        handVboId = 0
     }
 
     private class EyeFbo(
@@ -769,5 +1027,13 @@ class SpatialRenderer(
 
     companion object {
         const val PRIMARY_PANEL_ID = "primary_theater"
+        private val HAND_BONES = intArrayOf(
+            0, 1, 1, 2, 2, 3, 3, 4,
+            0, 5, 5, 6, 6, 7, 7, 8,
+            5, 9, 9, 10, 10, 11, 11, 12,
+            9, 13, 13, 14, 14, 15, 15, 16,
+            13, 17, 17, 18, 18, 19, 19, 20,
+            0, 17
+        )
     }
 }
