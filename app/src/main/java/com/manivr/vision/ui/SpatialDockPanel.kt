@@ -27,6 +27,7 @@ import com.manivr.vision.engine.SpatialPanel
 import com.manivr.vision.engine.SpatialRenderer
 import com.manivr.vision.engine.SpatialSnapper
 import com.manivr.vision.engine.VrPrefs
+import com.manivr.vision.engine.WorkspaceLayoutMode
 import kotlin.math.roundToInt
 
 class SpatialDockPanel(
@@ -52,6 +53,13 @@ class SpatialDockPanel(
     private val onToggleTheater: (String) -> Unit,
     private val onBringAllHere: () -> Unit,
     private val onResetLayout: () -> Unit,
+    private val onApplyRefreshRate: (Int) -> Unit,
+    private val onSetHandTrackingEnabled: (Boolean) -> Unit,
+    private val onEnvironmentChanged: (EnvironmentMode) -> Unit,
+    private val onWorkspaceLayoutModeChanged: (WorkspaceLayoutMode) -> Unit,
+    private val onClearDrawings: () -> Unit,
+    private val onLaunchTutorial: () -> Unit,
+    private val onHudPreferenceChanged: () -> Unit,
     private val onLayoutChanged: () -> Unit
 ) {
     private val uiHandler = Handler(Looper.getMainLooper())
@@ -83,9 +91,9 @@ class SpatialDockPanel(
         id = CALIBRATION_PANEL_ID,
         yawDeg = 0f,
         pitchDeg = 0f,
-        distanceM = 2.35f,
-        widthM = 1.75f,
-        heightM = 1.10f,
+        distanceM = 2.30f,
+        widthM = 1.98f,
+        heightM = 1.28f,
         curvatureDeg = 18f,
         visible = false
     )
@@ -94,9 +102,9 @@ class SpatialDockPanel(
         id = APPS_DRAWER_PANEL_ID,
         yawDeg = -36f,
         pitchDeg = 0f,
-        distanceM = 2.45f,
-        widthM = 1.95f,
-        heightM = 1.25f,
+        distanceM = 2.40f,
+        widthM = 2.02f,
+        heightM = 1.30f,
         curvatureDeg = 20f,
         visible = false
     )
@@ -137,9 +145,13 @@ class SpatialDockPanel(
     private var dockSbsBtn: Button? = null
     private var dockHandsBtn: Button? = null
     private var dockStatusLabel: TextView? = null
-    private var shizukuStatusLabel: TextView? = null
-    private var shizukuAppsList: LinearLayout? = null
+    private var settingsHubView: SettingsHubPanel? = null
+    private var appLibraryView: AppLibraryPanel? = null
     private var autoHideDuringMovie: Boolean = false
+
+    var onVideoSourceStarted: ((String) -> Unit)? = null
+    var onVideoStoppedToHome: (() -> Unit)? = null
+    var onPlaybackActiveChanged: ((Boolean) -> Unit)? = null
 
     private val progressTicker = object : Runnable {
         override fun run() {
@@ -175,34 +187,63 @@ class SpatialDockPanel(
         calibrationHost = VirtualPanelHost(
             appContext = context,
             panel = calibrationPanel,
-            virtualWidth = 1120,
-            virtualHeight = 760,
+            virtualWidth = 1240,
+            virtualHeight = 820,
             densityDpi = 220,
             transparentBackground = false
         ) { ctx, _ ->
-            CalibrationDialogView(
-                ctx = ctx,
+            SettingsHubPanel(
+                appContext = context,
+                uiContext = ctx,
                 panel = calibrationPanel,
                 renderer = renderer,
                 vrPrefs = vrPrefs,
-                onBringAllHere = onBringAllHere,
+                cinemaManager = cinemaManager,
+                shizukuAppRunner = shizukuAppRunner,
+                onApplyRefreshRate = onApplyRefreshRate,
+                onSetHandTrackingEnabled = onSetHandTrackingEnabled,
+                onEnvironmentChanged = onEnvironmentChanged,
+                onWorkspaceLayoutModeChanged = onWorkspaceLayoutModeChanged,
+                onClearDrawings = onClearDrawings,
+                onResetAppOrder = { appLibraryView?.resetOrderAndRefresh() },
                 onResetLayout = onResetLayout,
+                onBringAllHere = onBringAllHere,
+                onLaunchTutorial = onLaunchTutorial,
+                onHudPreferenceChanged = onHudPreferenceChanged,
                 onLayoutChanged = onLayoutChanged,
-                onStatusToast = { msg -> showStatusToast(msg) }
-            ) {
-                calibrationPanel.visible = false
-                onLayoutChanged()
-            }
+                onStatusToast = { msg -> showStatusToast(msg) },
+                onClose = {
+                    calibrationPanel.visible = false
+                    onLayoutChanged()
+                }
+            ).also { settingsHubView = it }
         }
 
         appsDrawerHost = VirtualPanelHost(
             appContext = context,
             panel = appsDrawerPanel,
-            virtualWidth = 1200,
-            virtualHeight = 780,
+            virtualWidth = 1240,
+            virtualHeight = 820,
             densityDpi = 220,
             transparentBackground = false
-        ) { ctx, _ -> buildAppsDrawerView(ctx) }
+        ) { ctx, host ->
+            AppLibraryPanel(
+                uiContext = ctx,
+                panel = appsDrawerPanel,
+                host = host,
+                renderer = renderer,
+                vrPrefs = vrPrefs,
+                shizukuAppRunner = shizukuAppRunner,
+                browserPanel = browserPanel,
+                onLaunchNativeModule = { moduleId -> launchNativeVrModule(moduleId) },
+                onToggleTheater = onToggleTheater,
+                onLayoutChanged = onLayoutChanged,
+                onClose = {
+                    appsDrawerPanel.visible = false
+                    onLayoutChanged()
+                }
+            ).also { appLibraryView = it }
+        }
 
         rebuildAllHosts()
 
@@ -213,14 +254,17 @@ class SpatialDockPanel(
         cinemaManager.onReturnedToHome = {
             uiHandler.post {
                 attachCinemaHomeIfIdle()
+                onVideoStoppedToHome?.invoke()
             }
         }
         cinemaManager.onPlaybackStateChanged = {
             uiHandler.post {
-                playPauseBtn?.text = if (cinemaManager.isPlaying()) "Pause" else "Play"
-                if (autoHideDuringMovie && cinemaManager.isPlaying()) {
+                val playing = cinemaManager.isPlaying()
+                playPauseBtn?.text = if (playing) "Pause" else "Play"
+                if (autoHideDuringMovie && playing) {
                     dockPanel.visible = false
                 }
+                onPlaybackActiveChanged?.invoke(playing)
             }
         }
         cinemaManager.onTracksChanged = {
@@ -291,8 +335,23 @@ class SpatialDockPanel(
 
     fun showStatusToast(message: String) {
         uiHandler.post {
-            dockStatusLabel?.text = message
+            if (renderer.config.dndHideNotifications) {
+                dockStatusLabel?.text = "DND"
+            } else {
+                dockStatusLabel?.text = message
+            }
         }
+    }
+
+    fun openSettingsHub() {
+        calibrationPanel.visible = true
+        if (calibrationPanel.surface != null) calibrationHost.attach()
+        settingsHubView?.refreshLiveStates()
+        onLayoutChanged()
+    }
+
+    fun refreshSettingsHub() {
+        settingsHubView?.refreshLiveStates()
     }
 
     fun showAppsDrawer() {
@@ -304,6 +363,23 @@ class SpatialDockPanel(
         if (appsDrawerPanel.surface != null) appsDrawerHost.attach()
         shizukuAppRunner.checkAndBind()
         refreshAppsDrawerUi()
+    }
+
+    private fun launchNativeVrModule(moduleId: String) {
+        when (moduleId) {
+            "vr:cinema" -> showCinemaControls()
+            "vr:browser" -> browserPanel.showFrontOrSide(sideBySide = false)
+            "vr:youtube" -> browserPanel.openUrl("https://m.youtube.com", sideBySide = false)
+            "vr:draw" -> onToggleDrawMode()
+            "vr:objects3d" -> onSpawn3DObject()
+            "vr:popgame" -> onTogglePopGame()
+            "vr:clock" -> onToggleClock()
+            "vr:weather" -> onToggleWeather()
+            "vr:guide" -> onToggleGuide()
+            "vr:settings" -> openSettingsHub()
+            "vr:tutorial" -> onLaunchTutorial()
+        }
+        onLayoutChanged()
     }
 
     fun findHostForPanel(panelId: String): VirtualPanelHost? =
@@ -429,8 +505,9 @@ class SpatialDockPanel(
 
         row1.addView(dockTileButton(ctx, "Settings") {
             calibrationPanel.visible = !calibrationPanel.visible
-            if (calibrationPanel.visible && calibrationPanel.surface != null) {
-                calibrationHost.attach()
+            if (calibrationPanel.visible) {
+                if (calibrationPanel.surface != null) calibrationHost.attach()
+                settingsHubView?.refreshLiveStates()
             }
             onLayoutChanged()
         })
@@ -579,15 +656,23 @@ class SpatialDockPanel(
             setPadding(16, 14, 16, 14)
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
             setOnClickListener {
-                host.showSoftKeyboard(this) { url -> cinemaManager.playUrl(url) }
+                host.showSoftKeyboard(this) { url ->
+                    onVideoSourceStarted?.invoke(url)
+                    cinemaManager.playUrl(url)
+                }
             }
         }
         urlRow.addView(urlInput)
         urlRow.addView(dockTileButton(ctx, "Keyboard") {
-            host.showSoftKeyboard(urlInput) { url -> cinemaManager.playUrl(url) }
+            host.showSoftKeyboard(urlInput) { url ->
+                onVideoSourceStarted?.invoke(url)
+                cinemaManager.playUrl(url)
+            }
         })
         urlRow.addView(dockTileButton(ctx, "Play Stream URL", accent = true) {
-            cinemaManager.playUrl(urlInput.text.toString())
+            val u = urlInput.text.toString()
+            onVideoSourceStarted?.invoke(u)
+            cinemaManager.playUrl(u)
         })
         root.addView(urlRow)
 
@@ -680,6 +765,7 @@ class SpatialDockPanel(
                 row.addView(info)
 
                 row.addView(dockTileButton(ctx, "Play", accent = true) {
+                    onVideoSourceStarted?.invoke(item.uri.toString())
                     cinemaManager.playUri(item.uri)
                 })
                 box.addView(row)
@@ -687,101 +773,8 @@ class SpatialDockPanel(
         }
     }
 
-    private fun buildAppsDrawerView(ctx: Context): View {
-        val root = LinearLayout(ctx).apply {
-            orientation = LinearLayout.VERTICAL
-            background = SpatialUiStyle.glassPanelDrawable()
-        }
-
-        root.addView(
-            SpatialUiStyle.buildWindowManipulationBar(
-                ctx = ctx,
-                title = "Android Apps (Shizuku Floating Display)",
-                panel = appsDrawerPanel,
-                renderer = renderer,
-                onTheaterClick = {
-                    val targetId = if (shizukuAppRunner.appPanel.visible) {
-                        ShizukuAppRunner.PANEL_ID
-                    } else {
-                        APPS_DRAWER_PANEL_ID
-                    }
-                    onToggleTheater(targetId)
-                },
-                onLayoutChanged = onLayoutChanged,
-                onClose = {
-                    appsDrawerPanel.visible = false
-                    onLayoutChanged()
-                }
-            )
-        )
-
-        val statusBar = LinearLayout(ctx).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            setBackgroundColor(Color.rgb(20, 26, 40))
-            setPadding(14, 8, 14, 8)
-        }
-        val stTv = SpatialUiStyle.labelText(ctx, "Shizuku: ${shizukuAppRunner.getStatusText()}").apply {
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-        }
-        shizukuStatusLabel = stTv
-        statusBar.addView(stTv)
-
-        statusBar.addView(SpatialUiStyle.pillButton(ctx, "Connect / Guide", accent = true) {
-            shizukuAppRunner.checkAndBind()
-            stTv.text = "Shizuku: ${shizukuAppRunner.getStatusText()} — Enable Wireless Debugging -> Start in Shizuku app"
-        })
-        statusBar.addView(SpatialUiStyle.pillButton(ctx, "App Back") {
-            shizukuAppRunner.sendBackKey()
-        })
-        statusBar.addView(SpatialUiStyle.pillButton(ctx, "Refresh") {
-            refreshAppsDrawerUi()
-        })
-        root.addView(statusBar)
-
-        val scroll = ScrollView(ctx).apply {
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                0,
-                1f
-            )
-        }
-        val list = LinearLayout(ctx).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(14, 10, 14, 14)
-        }
-        shizukuAppsList = list
-        scroll.addView(list)
-        root.addView(scroll)
-        return root
-    }
-
     fun refreshAppsDrawerUi() {
-        val list = shizukuAppsList ?: return
-        val ctx = list.context
-        uiHandler.post {
-            shizukuStatusLabel?.text = "Shizuku: ${shizukuAppRunner.getStatusText()}"
-            list.removeAllViews()
-            val apps = shizukuAppRunner.queryLaunchableApps()
-            for (app in apps) {
-                val row = LinearLayout(ctx).apply {
-                    orientation = LinearLayout.HORIZONTAL
-                    gravity = Gravity.CENTER_VERTICAL
-                    setPadding(8, 6, 8, 6)
-                }
-                val iconView = ImageView(ctx).apply {
-                    setImageDrawable(app.icon)
-                    layoutParams = LinearLayout.LayoutParams(44, 44).apply { setMargins(0, 0, 14, 0) }
-                }
-                row.addView(iconView)
-                row.addView(
-                    SpatialUiStyle.pillButton(ctx, "${app.label} (${app.packageName})") {
-                        shizukuAppRunner.launchApp(app, sideBySide = true)
-                    }
-                )
-                list.addView(row)
-            }
-        }
+        appLibraryView?.refresh()
     }
 
     private fun buildCinemaControlsView(ctx: Context, host: VirtualPanelHost): View {
@@ -887,7 +880,7 @@ class SpatialDockPanel(
             gravity = Gravity.CENTER_VERTICAL
             setPadding(0, 6, 0, 4)
         }
-        val btLbl = SpatialUiStyle.labelText(ctx, "BT Audio Sync: 0 ms").apply {
+        val btLbl = SpatialUiStyle.labelText(ctx, "BT Audio Sync: ${cinemaManager.btAudioSyncMs} ms").apply {
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
         }
         btSyncLabel = btLbl
@@ -981,6 +974,7 @@ class SpatialDockPanel(
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
             setOnClickListener {
                 host.showSoftKeyboard(this) { url ->
+                    onVideoSourceStarted?.invoke(url)
                     cinemaManager.playUrl(url)
                     refreshRecentStreams()
                 }
@@ -989,12 +983,15 @@ class SpatialDockPanel(
         urlRow.addView(streamInput)
         urlRow.addView(SpatialUiStyle.pillButton(ctx, "Keys") {
             host.showSoftKeyboard(streamInput) { url ->
+                onVideoSourceStarted?.invoke(url)
                 cinemaManager.playUrl(url)
                 refreshRecentStreams()
             }
         })
         urlRow.addView(SpatialUiStyle.pillButton(ctx, "Play URL", accent = true) {
-            cinemaManager.playUrl(streamInput.text.toString())
+            val u = streamInput.text.toString()
+            onVideoSourceStarted?.invoke(u)
+            cinemaManager.playUrl(u)
             refreshRecentStreams()
         })
         body.addView(urlRow)
@@ -1037,6 +1034,7 @@ class SpatialDockPanel(
             val res = if (item.width > 0) "${item.width}x${item.height}" else ""
             val label = "${item.title}  [${item.folder} • $res • $dur]"
             box.addView(SpatialUiStyle.pillButton(ctx, label) {
+                onVideoSourceStarted?.invoke(item.uri.toString())
                 cinemaManager.playUri(item.uri)
             })
         }
@@ -1048,6 +1046,7 @@ class SpatialDockPanel(
         box.removeAllViews()
         for (url in cinemaManager.getRecentStreams()) {
             box.addView(SpatialUiStyle.pillButton(ctx, "Recent: $url") {
+                onVideoSourceStarted?.invoke(url)
                 cinemaManager.playUrl(url)
             })
         }

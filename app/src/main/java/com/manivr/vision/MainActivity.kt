@@ -16,6 +16,7 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.view.Choreographer
 import android.view.Gravity
 import android.view.KeyEvent
 import android.view.MotionEvent
@@ -45,12 +46,15 @@ import com.manivr.vision.engine.SpatialPanel
 import com.manivr.vision.engine.SpatialRenderer
 import com.manivr.vision.engine.VrConfig
 import com.manivr.vision.engine.VrPrefs
+import com.manivr.vision.engine.WorkspaceLayoutMode
 import com.manivr.vision.input.HandTrackingController
 import com.manivr.vision.input.HybridInputManager
 import com.manivr.vision.input.VoiceCommandController
 import com.manivr.vision.sandbox.AirDrawingSystem
 import com.manivr.vision.sandbox.BalloonPopGame
+import com.manivr.vision.ui.OnboardingTutorialOverlay
 import com.manivr.vision.ui.RadialAppRing
+import com.manivr.vision.ui.SessionRecoveryManager
 import com.manivr.vision.ui.SpatialDockPanel
 import com.manivr.vision.ui.VirtualPanelHost
 import com.manivr.vision.widgets.ClockWidgetPanel
@@ -82,6 +86,8 @@ class MainActivity : AppCompatActivity() {
     private lateinit var hybridInputManager: HybridInputManager
     private lateinit var handTrackingController: HandTrackingController
     private lateinit var voiceCommandController: VoiceCommandController
+    private lateinit var onboardingTutorial: OnboardingTutorialOverlay
+    private lateinit var sessionRecoveryManager: SessionRecoveryManager
 
     private lateinit var overlayBar: LinearLayout
     private lateinit var btnSbsMono: Button
@@ -94,6 +100,19 @@ class MainActivity : AppCompatActivity() {
     private var lastHandStatus: String = "Idle"
     private var batteryPct: Int = 100
     private var batteryTempTenthsC: Int = 300
+    private var measuredFps: Int = 60
+    private var fpsFrameCount: Int = 0
+    private var fpsLastSampleNs: Long = 0L
+    private var sessionRestoredOnce: Boolean = false
+
+    private val dwellZeroOrigin = floatArrayOf(0f, 0f, 0f)
+    private val dwellRayDir = floatArrayOf(0f, 0f, -1f)
+    private val dwellUv = FloatArray(2)
+    private var dwellPanelId: String? = null
+    private var dwellAnchorU: Float = 0f
+    private var dwellAnchorV: Float = 0f
+    private var dwellStartMs: Long = 0L
+    private var dwellLastTriggerMs: Long = 0L
 
     private val rayOrigin = floatArrayOf(0f, 0f, 0f)
     private val rayDir = floatArrayOf(0f, 0f, -1f)
@@ -114,7 +133,72 @@ class MainActivity : AppCompatActivity() {
     private val hudTickerRunnable = object : Runnable {
         override fun run() {
             updateHudPillText()
+            if (::sessionRecoveryManager.isInitialized) {
+                sessionRecoveryManager.saveSnapshot()
+            }
             uiHandler.postDelayed(this, 10_000L)
+        }
+    }
+
+    private val fpsFrameCallback = object : Choreographer.FrameCallback {
+        override fun doFrame(frameTimeNanos: Long) {
+            if (fpsLastSampleNs == 0L) {
+                fpsLastSampleNs = frameTimeNanos
+                fpsFrameCount = 0
+            } else {
+                fpsFrameCount++
+                val elapsedNs = frameTimeNanos - fpsLastSampleNs
+                if (elapsedNs >= 1_000_000_000L) {
+                    measuredFps = ((fpsFrameCount * 1_000_000_000L) / elapsedNs).toInt().coerceIn(1, 240)
+                    fpsFrameCount = 0
+                    fpsLastSampleNs = frameTimeNanos
+                    if (spatialRenderer.config.showFpsThermalHud) {
+                        updateHudPillText()
+                    }
+                }
+            }
+            Choreographer.getInstance().postFrameCallback(this)
+        }
+    }
+
+    private val gazeDwellRunnable = object : Runnable {
+        override fun run() {
+            val cfg = spatialRenderer.config
+            if (cfg.gazeDwellClickEnabled &&
+                spatialRenderer.interactionMode == SpatialRenderer.InteractionMode.UI &&
+                !spatialRenderer.radialAppRing.visible
+            ) {
+                orientationTracker.getForwardRay(dwellRayDir)
+                val hit = spatialRenderer.raycastClosestPanel(
+                    dwellZeroOrigin,
+                    dwellRayDir,
+                    dwellUv,
+                    includePrimary = hybridInputManager.isPrimaryInteractive
+                )
+                val now = System.currentTimeMillis()
+                if (hit != null) {
+                    val samePanel = hit.id == dwellPanelId
+                    val dist = kotlin.math.hypot(dwellUv[0] - dwellAnchorU, dwellUv[1] - dwellAnchorV)
+                    if (!samePanel || dist > 0.045f) {
+                        dwellPanelId = hit.id
+                        dwellAnchorU = dwellUv[0]
+                        dwellAnchorV = dwellUv[1]
+                        dwellStartMs = now
+                    } else {
+                        val requiredMs = (cfg.gazeDwellDurationSec * 1000f).toLong().coerceIn(400L, 1500L)
+                        if (now - dwellStartMs >= requiredMs && now - dwellLastTriggerMs >= 1200L) {
+                            dwellLastTriggerMs = now
+                            dwellStartMs = now
+                            dockPanel.findHostForPanel(hit.id)?.dispatchTapUV(dwellUv[0], dwellUv[1])
+                        }
+                    }
+                } else {
+                    dwellPanelId = null
+                }
+            } else {
+                dwellPanelId = null
+            }
+            uiHandler.postDelayed(this, 100L)
         }
     }
 
@@ -152,6 +236,9 @@ class MainActivity : AppCompatActivity() {
         ActivityResultContracts.OpenDocument()
     ) { uri ->
         if (uri != null) {
+            if (::sessionRecoveryManager.isInitialized) {
+                sessionRecoveryManager.trackVideoUri(uri.toString())
+            }
             cinemaManager.playUri(uri)
         }
     }
@@ -186,8 +273,15 @@ class MainActivity : AppCompatActivity() {
         spatialRenderer.snapshotManager = snapshotManager
 
         cinemaManager = CinemaPlayerManager(this, spatialRenderer, vrPrefs)
+        cinemaManager.setBtAudioSyncMs(vrConfig.defaultBtAvSyncMs)
         browserPanel = SpatialBrowserPanel(this, spatialRenderer, vrPrefs)
         shizukuAppRunner = ShizukuAppRunner(this, spatialRenderer)
+        sessionRecoveryManager = SessionRecoveryManager(
+            renderer = spatialRenderer,
+            vrPrefs = vrPrefs,
+            cinemaManager = cinemaManager,
+            browserPanel = browserPanel
+        )
 
         clockWidget = ClockWidgetPanel(this, spatialRenderer) { saveAllLayouts() }
         weatherWidget = WeatherWidgetPanel(
@@ -281,13 +375,69 @@ class MainActivity : AppCompatActivity() {
                 updateHudPillText()
                 dockPanel.refreshDockStates(handTrackingController.isEnabled && !handTrackingController.isSleeping)
             },
+            onApplyRefreshRate = { hz -> applyPreferredRefreshRate(hz) },
+            onSetHandTrackingEnabled = { enabled -> setHandTrackingMasterEnabled(enabled) },
+            onEnvironmentChanged = { mode ->
+                vrConfig = spatialRenderer.config
+                btnEnv.text = shortEnvLabel(mode)
+                handTrackingController.onEnvironmentModeChanged()
+                dockPanel.refreshDockStates(handTrackingController.isEnabled && !handTrackingController.isSleeping)
+            },
+            onWorkspaceLayoutModeChanged = { mode -> applyWorkspaceLayoutMode(mode) },
+            onClearDrawings = {
+                if (airDrawingSystem.isDrawMode) {
+                    airDrawingSystem.exitDrawMode()
+                }
+            },
+            onLaunchTutorial = {
+                onboardingTutorial.show(resetProgress = true)
+            },
+            onHudPreferenceChanged = {
+                vrConfig = spatialRenderer.config
+                btnSbsMono.text = if (vrConfig.sbsEnabled) "SBS" else "Mono"
+                updateHudPillText()
+                dockPanel.refreshDockStates(handTrackingController.isEnabled && !handTrackingController.isSleeping)
+            },
             onLayoutChanged = { saveAllLayouts() }
         )
+        onboardingTutorial = OnboardingTutorialOverlay(
+            appContext = this,
+            renderer = spatialRenderer,
+            vrPrefs = vrPrefs,
+            onOpenPalmRingTest = {
+                val fwd = FloatArray(3)
+                orientationTracker.getForwardRay(fwd)
+                spatialRenderer.radialAppRing.showOrTrackPalmWorld(fwd[0] * 1.4f, fwd[1] * 1.4f, fwd[2] * 1.4f)
+            },
+            onStatusToast = { msg -> dockPanel.showStatusToast(msg) },
+            onCompleted = {
+                saveAllLayouts()
+                dockPanel.refreshSettingsHub()
+            }
+        )
+        dockPanel.onVideoSourceStarted = { src ->
+            sessionRecoveryManager.trackVideoUri(src)
+            sessionRecoveryManager.saveSnapshot()
+        }
+        dockPanel.onVideoStoppedToHome = {
+            sessionRecoveryManager.clearActiveVideo()
+            sessionRecoveryManager.saveSnapshot()
+        }
+        dockPanel.onPlaybackActiveChanged = { playing ->
+            if (spatialRenderer.config.autoHideHandsInVideo) {
+                if (playing && handTrackingController.isEnabled) {
+                    handTrackingController.stop()
+                } else if (!playing && shouldAutoStartHands()) {
+                    handTrackingController.wakeHands()
+                }
+            }
+        }
         dockPanel.registerExtraHost(clockWidget.host)
         dockPanel.registerExtraHost(weatherWidget.host)
         dockPanel.registerExtraHost(controlsGuide.host)
         dockPanel.registerExtraHost(airDrawingSystem.toolbarHost)
         dockPanel.registerExtraHost(balloonPopGame.hudHost)
+        dockPanel.registerExtraHost(onboardingTutorial.host)
 
         browserPanel.onLayoutChanged = { saveAllLayouts() }
         browserPanel.onToggleTheater = { toggleTheaterModeForPanel(SpatialBrowserPanel.PANEL_ID) }
@@ -362,7 +512,9 @@ class MainActivity : AppCompatActivity() {
         }
         shizukuAppRunner.onDrmNotice = { notice ->
             uiHandler.post {
-                Toast.makeText(this, notice, Toast.LENGTH_LONG).show()
+                if (!spatialRenderer.config.dndHideNotifications) {
+                    Toast.makeText(this, notice, Toast.LENGTH_LONG).show()
+                }
                 dockPanel.showStatusToast(notice)
             }
         }
@@ -376,15 +528,28 @@ class MainActivity : AppCompatActivity() {
                 controlsGuide.attachIfReady()
                 airDrawingSystem.attachIfReady()
                 balloonPopGame.attachIfReady()
+                onboardingTutorial.attachIfReady()
+                if (!vrPrefs.isOnboardingCompleted()) {
+                    onboardingTutorial.show(resetProgress = true)
+                } else if (!sessionRestoredOnce) {
+                    sessionRestoredOnce = true
+                    sessionRecoveryManager.restoreIfEnabled(
+                        onAttachKnownPanels = {
+                            dockPanel.attachAllIfReady()
+                            clockWidget.attachIfReady()
+                            weatherWidget.attachIfReady()
+                            controlsGuide.attachIfReady()
+                        },
+                        onStatusToast = { msg -> dockPanel.showStatusToast(msg) }
+                    )
+                }
                 dockPanel.refreshDockStates(handTrackingController.isEnabled && !handTrackingController.isSleeping)
             }
         }
 
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         hideSystemBars()
-        if (vrConfig.lock120Hz) {
-            lockPreferred120HzDisplayMode()
-        }
+        applyPreferredRefreshRate(vrConfig.refreshRateHz)
 
         glSurfaceView = GLSurfaceView(this).apply {
             setEGLContextClientVersion(3)
@@ -506,8 +671,11 @@ class MainActivity : AppCompatActivity() {
             RadialAppRing.RingAction.GUIDE -> controlsGuide.toggleVisibility()
             RadialAppRing.RingAction.SETTINGS -> {
                 dockPanel.calibrationPanel.visible = !dockPanel.calibrationPanel.visible
-                if (dockPanel.calibrationPanel.visible && dockPanel.calibrationPanel.surface != null) {
-                    dockPanel.calibrationHost.attach()
+                if (dockPanel.calibrationPanel.visible) {
+                    if (dockPanel.calibrationPanel.surface != null) {
+                        dockPanel.calibrationHost.attach()
+                    }
+                    dockPanel.refreshSettingsHub()
                 }
                 saveAllLayouts()
             }
@@ -533,6 +701,40 @@ class MainActivity : AppCompatActivity() {
 
     private fun saveAllLayouts() {
         vrPrefs.savePanelLayouts(spatialRenderer.getAllPanels())
+        if (::sessionRecoveryManager.isInitialized) {
+            sessionRecoveryManager.saveSnapshot()
+        }
+    }
+
+    private fun applyWorkspaceLayoutMode(mode: WorkspaceLayoutMode) {
+        if (mode == WorkspaceLayoutMode.CURVED_CAROUSEL) {
+            val slots = floatArrayOf(-40f, 40f, -76f, 76f, -110f, 110f)
+            var idx = 0
+            for (p in spatialRenderer.getAllPanels()) {
+                if (p.visible &&
+                    p.id != SpatialRenderer.PRIMARY_PANEL_ID &&
+                    p.id != SpatialDockPanel.DOCK_PANEL_ID &&
+                    p.id != OnboardingTutorialOverlay.PANEL_ID
+                ) {
+                    val yaw = slots[idx % slots.size]
+                    p.yawDeg = yaw
+                    p.pitchDeg = 0f
+                    p.distanceM = 2.40f
+                    idx++
+                }
+            }
+        }
+        saveAllLayouts()
+    }
+
+    private fun setHandTrackingMasterEnabled(enabled: Boolean) {
+        if (enabled) {
+            handTrackingController.wakeHands()
+        } else {
+            handTrackingController.stop()
+        }
+        dockPanel.refreshDockStates(handTrackingController.isEnabled && !handTrackingController.isSleeping)
+        updateHudPillText()
     }
 
     private fun restoreAllLayouts() {
@@ -553,6 +755,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun shouldAutoStartHands(): Boolean {
+        if (!spatialRenderer.config.handTrackingEnabled) return false
         val mode = vrConfig.inputMode
         return mode == InputMode.HAND_TRACKING || mode == InputMode.HYBRID_AUTO
     }
@@ -764,8 +967,15 @@ class MainActivity : AppCompatActivity() {
         val timeStr = hudTimeFmt.format(Date())
         val wifiStr = if (isWifiConnected()) "📶 Wi-Fi" else "⊘ No Wi-Fi"
         val tempC = batteryTempTenthsC / 10f
-        val thermalBadge = if (tempC > 43.0f) "  |  🔥 ${"%.1f".format(Locale.US, tempC)}°C" else ""
-        val text = "🕒 $timeStr  |  🔋 $batteryPct%  |  $wifiStr$thermalBadge  |  $modeLabel ($lastHandStatus:$lastHandCount)"
+        val hudTelemetry = if (spatialRenderer.config.showFpsThermalHud) {
+            "  |  $measuredFps FPS • ${"%.1f".format(Locale.US, tempC)}°C"
+        } else if (tempC > 43.0f) {
+            "  |  🔥 ${"%.1f".format(Locale.US, tempC)}°C"
+        } else {
+            ""
+        }
+        val dndTag = if (spatialRenderer.config.dndHideNotifications) "  |  🔕 DND" else ""
+        val text = "🕒 $timeStr  |  🔋 $batteryPct%  |  $wifiStr$hudTelemetry$dndTag  |  $modeLabel ($lastHandStatus:$lastHandCount)"
 
         val pillBgColor = if (tempC > 43.0f) Color.argb(195, 76, 22, 16) else Color.argb(175, 10, 14, 24)
         (hudStatusPillLeft.background as? GradientDrawable)?.setColor(pillBgColor)
@@ -903,6 +1113,10 @@ class MainActivity : AppCompatActivity() {
         registerReceiver(batteryReceiver, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
         uiHandler.removeCallbacks(hudTickerRunnable)
         uiHandler.post(hudTickerRunnable)
+        Choreographer.getInstance().removeFrameCallback(fpsFrameCallback)
+        Choreographer.getInstance().postFrameCallback(fpsFrameCallback)
+        uiHandler.removeCallbacks(gazeDwellRunnable)
+        uiHandler.postDelayed(gazeDwellRunnable, 200L)
         orientationTracker.start()
         spatialRenderer.syncPassthroughPowerState()
         hybridInputManager.start()
@@ -916,11 +1130,14 @@ class MainActivity : AppCompatActivity() {
         controlsGuide.attachIfReady()
         airDrawingSystem.attachIfReady()
         balloonPopGame.attachIfReady()
+        onboardingTutorial.attachIfReady()
     }
 
     override fun onPause() {
         uiHandler.removeCallbacks(hideOverlayRunnable)
         uiHandler.removeCallbacks(hudTickerRunnable)
+        uiHandler.removeCallbacks(gazeDwellRunnable)
+        Choreographer.getInstance().removeFrameCallback(fpsFrameCallback)
         runCatching { unregisterReceiver(batteryReceiver) }
         saveAllLayouts()
         vrPrefs.save(spatialRenderer.config)
@@ -945,6 +1162,7 @@ class MainActivity : AppCompatActivity() {
         controlsGuide.release()
         airDrawingSystem.release()
         balloonPopGame.release()
+        onboardingTutorial.release()
         dockPanel.release()
         browserPanel.release()
         cinemaManager.release()
@@ -969,7 +1187,7 @@ class MainActivity : AppCompatActivity() {
         controller.hide(WindowInsetsCompat.Type.systemBars())
     }
 
-    private fun lockPreferred120HzDisplayMode() {
+    private fun applyPreferredRefreshRate(targetHz: Int) {
         val currentDisplay = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             display
         } else {
@@ -977,13 +1195,12 @@ class MainActivity : AppCompatActivity() {
             windowManager.defaultDisplay
         } ?: return
 
-        val mode120 = currentDisplay.supportedModes
-            .filter { it.refreshRate >= 119.0f }
-            .maxByOrNull { it.refreshRate }
+        val chosen = currentDisplay.supportedModes
+            .minByOrNull { abs(it.refreshRate - targetHz.toFloat()) }
             ?: return
 
         window.attributes = window.attributes.apply {
-            preferredDisplayModeId = mode120.modeId
+            preferredDisplayModeId = chosen.modeId
         }
     }
 

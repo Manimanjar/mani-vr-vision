@@ -25,6 +25,9 @@ import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import com.manivr.vision.engine.SpatialPanel
+import com.manivr.vision.engine.VrPrefs
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import kotlin.math.hypot
 
 class VirtualPanelHost(
@@ -39,14 +42,13 @@ class VirtualPanelHost(
     private val displayManager =
         appContext.getSystemService(Context.DISPLAY_SERVICE) as DisplayManager
     private val mainHandler = Handler(Looper.getMainLooper())
+    private val vrPrefs = VrPrefs(appContext)
 
     private var virtualDisplay: VirtualDisplay? = null
     private var presentation: Presentation? = null
     private var attachedSurface: Surface? = null
     private var rootContainer: FrameLayout? = null
-    private var keyboardContainer: LinearLayout? = null
-    private var activeInputTarget: EditText? = null
-    private var onKeyboardSubmit: ((String) -> Unit)? = null
+    private var proKeyboard: ProVirtualKeyboard? = null
 
     private var activeDownTime: Long = 0L
 
@@ -123,11 +125,20 @@ class VirtualPanelHost(
                             FrameLayout.LayoutParams.MATCH_PARENT
                         )
                     )
-                    val kb = buildSoftKeyboard(context)
-                    kb.visibility = View.GONE
-                    keyboardContainer = kb
+                    val kb = ProVirtualKeyboard(
+                        appContext = appContext,
+                        uiContext = context,
+                        vrPrefs = vrPrefs,
+                        onDispatchKeyEvent = { ev -> presentation?.dispatchKeyEvent(ev) },
+                        onSubmitText = { txt -> proKeyboard?.onKeyboardSubmit?.invoke(txt) },
+                        onPlayYouTubeId = { ytId -> globalPlayYouTubeIdHandler?.invoke(ytId) },
+                        onHideRequested = { hideSoftKeyboard() },
+                        onFallbackMicRequest = globalMicDictationHandler
+                    )
+                    kb.rootView.visibility = View.GONE
+                    proKeyboard = kb
                     root.addView(
-                        kb,
+                        kb.rootView,
                         FrameLayout.LayoutParams(
                             FrameLayout.LayoutParams.MATCH_PARENT,
                             FrameLayout.LayoutParams.WRAP_CONTENT,
@@ -157,7 +168,8 @@ class VirtualPanelHost(
         virtualDisplay = null
         attachedSurface = null
         rootContainer = null
-        keyboardContainer = null
+        proKeyboard?.release()
+        proKeyboard = null
     }
 
     fun dispatchTouchUV(u: Float, v: Float, action: Int) {
@@ -313,152 +325,30 @@ class VirtualPanelHost(
         return false
     }
 
+    fun getWebViewUrlSync(): String? {
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            return findWebView(rootContainer)?.url
+        }
+        var result: String? = null
+        val latch = CountDownLatch(1)
+        mainHandler.post {
+            result = findWebView(rootContainer)?.url
+            latch.countDown()
+        }
+        runCatching { latch.await(200L, TimeUnit.MILLISECONDS) }
+        return result
+    }
+
     fun showSoftKeyboard(target: EditText?, onSubmit: ((String) -> Unit)? = null) {
         runOnMain {
-            activeInputTarget = target
-            onKeyboardSubmit = onSubmit
-            keyboardContainer?.visibility = View.VISIBLE
+            proKeyboard?.setVisibleTarget(target, onSubmit)
+            proKeyboard?.rootView?.visibility = View.VISIBLE
         }
     }
 
     fun hideSoftKeyboard() {
         runOnMain {
-            keyboardContainer?.visibility = View.GONE
-        }
-    }
-
-    private fun buildSoftKeyboard(ctx: Context): LinearLayout {
-        val bg = GradientDrawable().apply {
-            setColor(Color.argb(242, 16, 22, 34))
-            setStroke(2, Color.argb(120, 90, 190, 255))
-        }
-        val kb = LinearLayout(ctx).apply {
-            orientation = LinearLayout.VERTICAL
-            background = bg
-            setPadding(12, 10, 12, 10)
-        }
-
-        val rows = listOf(
-            listOf("1", "2", "3", "4", "5", "6", "7", "8", "9", "0", "-", "/"),
-            listOf("q", "w", "e", "r", "t", "y", "u", "i", "o", "p", ":", "."),
-            listOf("a", "s", "d", "f", "g", "h", "j", "k", "l", "?", "=", "&"),
-            listOf("z", "x", "c", "v", "b", "n", "m", ".com", "SPACE", "⌫"),
-            listOf("Mic", "Search / Go", "Play YT Link", "Clear", "HIDE")
-        )
-
-        for (rowKeys in rows) {
-            val row = LinearLayout(ctx).apply {
-                orientation = LinearLayout.HORIZONTAL
-                layoutParams = LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.MATCH_PARENT,
-                    LinearLayout.LayoutParams.WRAP_CONTENT
-                ).apply { setMargins(0, 3, 0, 3) }
-            }
-            for (key in rowKeys) {
-                val weight = when (key) {
-                    "SPACE" -> 2.2f
-                    "Search / Go", "Play YT Link" -> 1.8f
-                    "Mic", "Clear", "HIDE", ".com", "⌫" -> 1.25f
-                    else -> 1f
-                }
-                val btn = Button(ctx).apply {
-                    text = key
-                    textSize = 12f
-                    isAllCaps = false
-                    setTextColor(Color.WHITE)
-                    setBackgroundColor(
-                        when (key) {
-                            "Search / Go" -> Color.rgb(34, 128, 220)
-                            "Play YT Link" -> Color.rgb(184, 34, 46)
-                            "Mic" -> Color.rgb(26, 138, 126)
-                            "Clear", "⌫" -> Color.rgb(140, 48, 56)
-                            "HIDE" -> Color.rgb(60, 68, 84)
-                            else -> Color.rgb(36, 44, 62)
-                        }
-                    )
-                    setPadding(4, 6, 4, 6)
-                    minHeight = 0
-                    minimumHeight = 0
-                    minWidth = 0
-                    minimumWidth = 0
-                    layoutParams = LinearLayout.LayoutParams(
-                        0,
-                        LinearLayout.LayoutParams.WRAP_CONTENT,
-                        weight
-                    ).apply { setMargins(3, 0, 3, 0) }
-                    setOnClickListener { handleKeyPress(key) }
-                }
-                row.addView(btn)
-            }
-            kb.addView(row)
-        }
-        return kb
-    }
-
-    private fun handleKeyPress(key: String) {
-        val target = activeInputTarget
-        when (key) {
-            "HIDE" -> hideSoftKeyboard()
-            "Mic" -> {
-                globalMicDictationHandler?.invoke { spoken ->
-                    runOnMain { insertText(spoken) }
-                }
-            }
-            "Search / Go" -> {
-                val text = target?.text?.toString().orEmpty()
-                onKeyboardSubmit?.invoke(text)
-                if (target == null) {
-                    presentation?.dispatchKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_ENTER))
-                    presentation?.dispatchKeyEvent(KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_ENTER))
-                }
-                hideSoftKeyboard()
-            }
-            "Play YT Link" -> {
-                val raw = target?.text?.toString().orEmpty().trim()
-                val ytId = extractYouTubeVideoId(raw)
-                if (ytId != null) {
-                    globalPlayYouTubeIdHandler?.invoke(ytId)
-                    hideSoftKeyboard()
-                } else if (raw.isNotEmpty()) {
-                    onKeyboardSubmit?.invoke(raw)
-                    hideSoftKeyboard()
-                }
-            }
-            "Clear" -> {
-                if (target != null) {
-                    target.setText("")
-                }
-            }
-            "⌫" -> {
-                if (target != null) {
-                    val text = target.text
-                    val pos = target.selectionStart.coerceIn(0, text?.length ?: 0)
-                    if (pos > 0) {
-                        text?.delete(pos - 1, pos)
-                    } else if ((text?.length ?: 0) > 0) {
-                        val len = text!!.length
-                        text.delete(len - 1, len)
-                    }
-                } else {
-                    presentation?.dispatchKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_DEL))
-                    presentation?.dispatchKeyEvent(KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_DEL))
-                }
-            }
-            "SPACE" -> insertText(" ")
-            else -> insertText(key)
-        }
-    }
-
-    private fun insertText(txt: String) {
-        val target = activeInputTarget
-        if (target != null) {
-            val len = target.text?.length ?: 0
-            val pos = target.selectionStart.let { if (it in 0..len) it else len }
-            target.text?.insert(pos, txt)
-        } else {
-            val events = android.view.KeyCharacterMap.load(android.view.KeyCharacterMap.VIRTUAL_KEYBOARD)
-                .getEvents(txt.toCharArray())
-            events?.forEach { presentation?.dispatchKeyEvent(it) }
+            proKeyboard?.rootView?.visibility = View.GONE
         }
     }
 

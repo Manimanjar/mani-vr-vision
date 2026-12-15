@@ -58,5 +58,16 @@ data class VrConfig(
     val screenBrightness: Float = 1.0f,
     val autoNextVideo: Boolean = true,
     val microgesturesEnabled: Boolean = true,
-    val workspaceLayoutMode: WorkspaceLayoutMode = WorkspaceLayoutMode.FREE_FLOAT
+    val workspaceLayoutMode: WorkspaceLayoutMode = WorkspaceLayoutMode.FREE_FLOAT,
+    val refreshRateHz: Int = 120,
+    val showFpsThermalHud: Boolean = true,
+    val dndHideNotifications: Boolean = false,
+    val handTrackingEnabled: Boolean = true,
+    val pinchSensitivity: Float = 0.50f,
+    val gazeDwellClickEnabled: Boolean = false,
+    val gazeDwellDurationSec: Float = 0.80f,
+    val autoHideHandsInVideo: Boolean = true,
+    val restoreSessionOnLaunch: Boolean = true,
+    val defaultBtAvSyncMs: Int = 0,
+    val keyboardSoundEnabled: Boolean = true
 )

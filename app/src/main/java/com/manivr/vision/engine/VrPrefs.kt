@@ -44,11 +44,26 @@ class VrPrefs(context: Context) {
             screenBrightness = prefs.getFloat(KEY_SCREEN_BRIGHTNESS, defaults.screenBrightness).coerceIn(0.3f, 1.2f),
             autoNextVideo = prefs.getBoolean(KEY_AUTO_NEXT_VIDEO, defaults.autoNextVideo),
             microgesturesEnabled = prefs.getBoolean(KEY_MICROGESTURES_ENABLED, defaults.microgesturesEnabled),
-            workspaceLayoutMode = readEnum(KEY_WORKSPACE_LAYOUT, defaults.workspaceLayoutMode)
+            workspaceLayoutMode = readEnum(KEY_WORKSPACE_LAYOUT, defaults.workspaceLayoutMode),
+            refreshRateHz = prefs.getInt(
+                KEY_REFRESH_RATE_HZ,
+                if (prefs.getBoolean(KEY_LOCK_120HZ, defaults.lock120Hz)) 120 else 60
+            ).let { if (it in listOf(60, 90, 120)) it else 120 },
+            showFpsThermalHud = prefs.getBoolean(KEY_SHOW_FPS_THERMAL_HUD, defaults.showFpsThermalHud),
+            dndHideNotifications = prefs.getBoolean(KEY_DND_HIDE_NOTIFS, defaults.dndHideNotifications),
+            handTrackingEnabled = prefs.getBoolean(KEY_HAND_TRACKING_ENABLED, defaults.handTrackingEnabled),
+            pinchSensitivity = prefs.getFloat(KEY_PINCH_SENSITIVITY, defaults.pinchSensitivity).coerceIn(0.1f, 1.0f),
+            gazeDwellClickEnabled = prefs.getBoolean(KEY_GAZE_DWELL_ENABLED, defaults.gazeDwellClickEnabled),
+            gazeDwellDurationSec = prefs.getFloat(KEY_GAZE_DWELL_DURATION, defaults.gazeDwellDurationSec).coerceIn(0.4f, 1.5f),
+            autoHideHandsInVideo = prefs.getBoolean(KEY_AUTO_HIDE_HANDS_VIDEO, defaults.autoHideHandsInVideo),
+            restoreSessionOnLaunch = prefs.getBoolean(KEY_RESTORE_SESSION_ON_LAUNCH, defaults.restoreSessionOnLaunch),
+            defaultBtAvSyncMs = prefs.getInt(KEY_DEFAULT_BT_AV_SYNC_MS, defaults.defaultBtAvSyncMs).coerceIn(-500, 500),
+            keyboardSoundEnabled = prefs.getBoolean(KEY_KEYBOARD_SOUND_ENABLED, defaults.keyboardSoundEnabled)
         )
     }
 
     fun save(config: VrConfig) {
+        val normalizedHz = if (config.refreshRateHz in listOf(60, 90, 120)) config.refreshRateHz else 120
         prefs.edit()
             .putString(KEY_LENS_PRESET, config.lensPreset.name)
             .putString(KEY_ENV_MODE, config.environmentMode.name)
@@ -60,7 +75,7 @@ class VrPrefs(context: Context) {
             .putFloat(KEY_SCREEN_SCALE, config.screenScale)
             .putFloat(KEY_BARREL_K1, config.barrelK1)
             .putFloat(KEY_BARREL_K2, config.barrelK2)
-            .putBoolean(KEY_LOCK_120HZ, config.lock120Hz)
+            .putBoolean(KEY_LOCK_120HZ, normalizedHz == 120)
             .putBoolean(KEY_SBS_ENABLED, config.sbsEnabled)
             .putFloat(KEY_PASSTHROUGH_DIMMER, config.passthroughDimmer)
             .putFloat(KEY_PASSTHROUGH_OVERLAY, config.passthroughOverlayOpacity.coerceIn(0f, 1f))
@@ -72,6 +87,17 @@ class VrPrefs(context: Context) {
             .putBoolean(KEY_AUTO_NEXT_VIDEO, config.autoNextVideo)
             .putBoolean(KEY_MICROGESTURES_ENABLED, config.microgesturesEnabled)
             .putString(KEY_WORKSPACE_LAYOUT, config.workspaceLayoutMode.name)
+            .putInt(KEY_REFRESH_RATE_HZ, normalizedHz)
+            .putBoolean(KEY_SHOW_FPS_THERMAL_HUD, config.showFpsThermalHud)
+            .putBoolean(KEY_DND_HIDE_NOTIFS, config.dndHideNotifications)
+            .putBoolean(KEY_HAND_TRACKING_ENABLED, config.handTrackingEnabled)
+            .putFloat(KEY_PINCH_SENSITIVITY, config.pinchSensitivity.coerceIn(0.1f, 1.0f))
+            .putBoolean(KEY_GAZE_DWELL_ENABLED, config.gazeDwellClickEnabled)
+            .putFloat(KEY_GAZE_DWELL_DURATION, config.gazeDwellDurationSec.coerceIn(0.4f, 1.5f))
+            .putBoolean(KEY_AUTO_HIDE_HANDS_VIDEO, config.autoHideHandsInVideo)
+            .putBoolean(KEY_RESTORE_SESSION_ON_LAUNCH, config.restoreSessionOnLaunch)
+            .putInt(KEY_DEFAULT_BT_AV_SYNC_MS, config.defaultBtAvSyncMs.coerceIn(-500, 500))
+            .putBoolean(KEY_KEYBOARD_SOUND_ENABLED, config.keyboardSoundEnabled)
             .apply()
     }
 
@@ -184,6 +210,74 @@ class VrPrefs(context: Context) {
         prefs.edit().remove(KEY_OBJECTS_3D_JSON).apply()
     }
 
+    fun isOnboardingCompleted(): Boolean =
+        prefs.getBoolean(KEY_ONBOARDING_COMPLETED, false)
+
+    fun setOnboardingCompleted(completed: Boolean) {
+        prefs.edit().putBoolean(KEY_ONBOARDING_COMPLETED, completed).apply()
+    }
+
+    fun isKeyboardSoundEnabled(): Boolean =
+        prefs.getBoolean(KEY_KEYBOARD_SOUND_ENABLED, true)
+
+    fun setKeyboardSoundEnabled(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_KEYBOARD_SOUND_ENABLED, enabled).apply()
+    }
+
+    fun getAppFavorites(): Set<String> =
+        prefs.getStringSet(KEY_APP_FAVORITES, emptySet())?.toSet() ?: emptySet()
+
+    fun setAppFavorites(ids: Set<String>) {
+        prefs.edit().putStringSet(KEY_APP_FAVORITES, HashSet(ids)).apply()
+    }
+
+    fun getAppRecentsJson(): String? =
+        prefs.getString(KEY_APP_RECENTS_JSON, null)
+
+    fun saveAppRecentsJson(json: String) {
+        prefs.edit().putString(KEY_APP_RECENTS_JSON, json).apply()
+    }
+
+    fun getAppCustomOrderJson(): String? =
+        prefs.getString(KEY_APP_CUSTOM_ORDER_JSON, null)
+
+    fun saveAppCustomOrderJson(json: String) {
+        prefs.edit().putString(KEY_APP_CUSTOM_ORDER_JSON, json).apply()
+    }
+
+    fun getAppFoldersJson(): String? =
+        prefs.getString(KEY_APP_FOLDERS_JSON, null)
+
+    fun saveAppFoldersJson(json: String) {
+        prefs.edit().putString(KEY_APP_FOLDERS_JSON, json).apply()
+    }
+
+    fun getAppSortMode(): String =
+        prefs.getString(KEY_APP_SORT_MODE, "A-Z") ?: "A-Z"
+
+    fun saveAppSortMode(mode: String) {
+        prefs.edit().putString(KEY_APP_SORT_MODE, mode).apply()
+    }
+
+    fun resetAppLibraryOrder() {
+        prefs.edit()
+            .remove(KEY_APP_CUSTOM_ORDER_JSON)
+            .remove(KEY_APP_RECENTS_JSON)
+            .putString(KEY_APP_SORT_MODE, "A-Z")
+            .apply()
+    }
+
+    fun saveSessionRecoveryJson(json: String) {
+        prefs.edit().putString(KEY_SESSION_RECOVERY_JSON, json).apply()
+    }
+
+    fun loadSessionRecoveryJson(): String? =
+        prefs.getString(KEY_SESSION_RECOVERY_JSON, null)
+
+    fun clearSessionRecoveryJson() {
+        prefs.edit().remove(KEY_SESSION_RECOVERY_JSON).apply()
+    }
+
     private fun resumeKey(uriKey: String): String =
         "$RESUME_PREFIX${uriKey.hashCode()}_${uriKey.length}"
 
@@ -224,5 +318,23 @@ class VrPrefs(context: Context) {
         private const val KEY_KEEP_DRAWINGS = "air_draw_keep_drawings"
         private const val KEY_AIR_DRAWINGS_JSON = "air_draw_strokes_json"
         private const val KEY_OBJECTS_3D_JSON = "sandbox_3d_objects_json"
+        private const val KEY_REFRESH_RATE_HZ = "refresh_rate_hz"
+        private const val KEY_SHOW_FPS_THERMAL_HUD = "show_fps_thermal_hud"
+        private const val KEY_DND_HIDE_NOTIFS = "dnd_hide_notifications"
+        private const val KEY_HAND_TRACKING_ENABLED = "hand_tracking_enabled"
+        private const val KEY_PINCH_SENSITIVITY = "pinch_sensitivity"
+        private const val KEY_GAZE_DWELL_ENABLED = "gaze_dwell_click_enabled"
+        private const val KEY_GAZE_DWELL_DURATION = "gaze_dwell_duration_sec"
+        private const val KEY_AUTO_HIDE_HANDS_VIDEO = "auto_hide_hands_in_video"
+        private const val KEY_RESTORE_SESSION_ON_LAUNCH = "restore_session_on_launch"
+        private const val KEY_DEFAULT_BT_AV_SYNC_MS = "default_bt_av_sync_ms"
+        private const val KEY_KEYBOARD_SOUND_ENABLED = "keyboard_sound_enabled"
+        private const val KEY_ONBOARDING_COMPLETED = "onboarding_completed"
+        private const val KEY_APP_FAVORITES = "app_library_favorites"
+        private const val KEY_APP_RECENTS_JSON = "app_library_recents_json"
+        private const val KEY_APP_CUSTOM_ORDER_JSON = "app_library_custom_order_json"
+        private const val KEY_APP_FOLDERS_JSON = "app_library_folders_json"
+        private const val KEY_APP_SORT_MODE = "app_library_sort_mode"
+        private const val KEY_SESSION_RECOVERY_JSON = "session_recovery_json"
     }
 }
