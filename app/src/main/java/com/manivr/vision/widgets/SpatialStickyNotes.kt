@@ -170,10 +170,14 @@ class SpatialStickyNotes(
     }
 
     private fun spawnNoteInFront(slot: NoteSlot) {
+        val dir = FloatArray(3)
+        renderer.orientationTracker.getForwardRay(dir)
+        val headYaw = Math.toDegrees(kotlin.math.atan2(dir[0].toDouble(), -dir[2].toDouble())).toFloat()
+        val headPitch = Math.toDegrees(kotlin.math.asin(dir[1].coerceIn(-0.95f, 0.95f).toDouble())).toFloat()
         val offsetYaw = ((slot.index % 3) - 1) * 14f
         val offsetPitch = if (slot.index >= 3) -8f else 8f
-        slot.panel.yawDeg = renderer.headYawDeg + offsetYaw
-        slot.panel.pitchDeg = (renderer.headPitchDeg + offsetPitch).coerceIn(-45f, 45f)
+        slot.panel.yawDeg = headYaw + offsetYaw
+        slot.panel.pitchDeg = (headPitch + offsetPitch).coerceIn(-45f, 45f)
         slot.panel.distanceM = 1.95f
         slot.panel.visible = true
         if (slot.panel.surface != null) {
